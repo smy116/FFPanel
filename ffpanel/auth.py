@@ -39,4 +39,9 @@ class BasicAuthMiddleware:
             username, password = base64.b64decode(value[6:], validate=True).decode("utf-8").split(":", 1)
         except (ValueError, UnicodeDecodeError):
             return False
-        return secrets.compare_digest(username, self.settings.auth_username or "") and secrets.compare_digest(password, self.settings.auth_password or "")
+        # compare_digest rejects non-ASCII str, so compare UTF-8 bytes instead.
+        return secrets.compare_digest(
+            username.encode(), (self.settings.auth_username or "").encode()
+        ) and secrets.compare_digest(
+            password.encode(), (self.settings.auth_password or "").encode()
+        )

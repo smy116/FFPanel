@@ -53,6 +53,8 @@ def transcode_mode_chain(params: TranscodeParams) -> tuple[HardwareMode, ...]:
 
 
 class Scheduler:
+    loop_error_backoff_seconds = 2.0
+
     def __init__(
         self,
         settings: Settings,
@@ -224,49 +226,83 @@ class Scheduler:
 
     async def _transcode_loop(self) -> None:
         while not self._stopping.is_set():
-            item_id = self._next_transcode_id()
-            if not item_id:
-                await asyncio.sleep(0.35)
-                continue
-            task_id = self._task_id_for_file(item_id)
-            if not task_id:
-                continue
-            self._transcode_busy_task_id = task_id
-            self._operation_started(task_id)
             try:
-                await self._process_transcode(item_id)
-            finally:
-                self._transcode_busy_task_id = None
-                self._operation_finished(task_id)
+                worked = await self._transcode_step()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await self._loop_error("ffpanel-transcode")
+                continue
+            if not worked:
+                await asyncio.sleep(0.35)
+
+    async def _transcode_step(self) -> bool:
+        item_id = self._next_transcode_id()
+        if not item_id:
+            return False
+        task_id = self._task_id_for_file(item_id)
+        if not task_id:
+            return True
+        self._transcode_busy_task_id = task_id
+        self._operation_started(task_id)
+        try:
+            await self._process_transcode(item_id)
+        finally:
+            self._transcode_busy_task_id = None
+            self._operation_finished(task_id)
+        return True
 
     async def _transfer_loop(self) -> None:
         while not self._stopping.is_set():
-            target = self._next_transfer()
-            if not target:
-                await asyncio.sleep(0.35)
-                continue
-            kind, item_id = target
-            task_id = (
-                self._task_id_for_file(item_id)
-                if kind == "video"
-                else self._task_id_for_companion(item_id)
-            )
-            if not task_id:
-                continue
-            self._transfer_busy_task_id = task_id
-            self._operation_started(task_id)
             try:
-                if kind == "video":
-                    await self._process_upload(item_id)
-                else:
-                    await self._process_companion(item_id)
-            finally:
-                self._transfer_busy_task_id = None
-                self._operation_finished(task_id)
+                worked = await self._transfer_step()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await self._loop_error("ffpanel-transfer")
+                continue
+            if not worked:
+                await asyncio.sleep(0.35)
+
+    async def _transfer_step(self) -> bool:
+        target = self._next_transfer()
+        if not target:
+            return False
+        kind, item_id = target
+        task_id = (
+            self._task_id_for_file(item_id)
+            if kind == "video"
+            else self._task_id_for_companion(item_id)
+        )
+        if not task_id:
+            return True
+        self._transfer_busy_task_id = task_id
+        self._operation_started(task_id)
+        try:
+            if kind == "video":
+                await self._process_upload(item_id)
+            else:
+                await self._process_companion(item_id)
+        finally:
+            self._transfer_busy_task_id = None
+            self._operation_finished(task_id)
+        return True
+
+    async def _loop_error(self, name: str) -> None:
+        # Transient failures (for example SQLite "database is locked") must not end the
+        # worker for good: log, back off, and keep scheduling.
+        logging.getLogger("ffpanel").exception("Scheduler worker %s iteration failed; retrying", name)
+        await asyncio.sleep(self.loop_error_backoff_seconds)
 
     async def _status_loop(self) -> None:
         while not self._stopping.is_set():
-            await self.events.publish("system.status", self.system_status())
+            try:
+                await self.events.publish("system.status", self.system_status())
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await self._loop_error("ffpanel-status")
+                continue
             await asyncio.sleep(5)
 
     def _next_transcode_id(self) -> str | None:
@@ -277,10 +313,14 @@ class Scheduler:
                 .where(TaskFile.stage == FileStage.PENDING.value, Task.status.in_(ACTIVE_TASK_STATUSES), Task.stop_requested.is_(False))
                 .order_by(Task.created_at, TaskFile.created_at)
             ).all()
+            backpressured: bool | None = None
             for item in items:
                 destination = StorageLocation.model_validate(item.task.destination_json)
-                if destination.kind == StorageKind.RCLONE and self._remote_output_backpressured(session):
-                    continue
+                if destination.kind == StorageKind.RCLONE:
+                    if backpressured is None:
+                        backpressured = self._remote_output_backpressured(session)
+                    if backpressured:
+                        continue
                 return item.id
         return None
 
@@ -307,8 +347,22 @@ class Scheduler:
         return None
 
     def _remote_output_backpressured(self, session: Session) -> bool:
-        queued = session.scalar(select(func.count()).select_from(TaskFile).where(TaskFile.stage == FileStage.UPLOAD_QUEUED.value)) or 0
-        return queued >= 1
+        return self._active_upload_queued_count(session) >= 1
+
+    @staticmethod
+    def _active_upload_queued_count(session: Session) -> int:
+        # Artifacts parked by stopped or interrupted tasks are never uploaded by the
+        # transfer loop, so they must not hold back transcoding for other tasks.
+        return int(session.scalar(
+            select(func.count())
+            .select_from(TaskFile)
+            .join(Task)
+            .where(
+                TaskFile.stage == FileStage.UPLOAD_QUEUED.value,
+                Task.status.in_(ACTIVE_TASK_STATUSES),
+                Task.stop_requested.is_(False),
+            )
+        ) or 0)
 
     async def _process_transcode(self, item_id: str) -> None:
         try:
@@ -609,27 +663,38 @@ class Scheduler:
         )
         self._active_transcode = (task_id, process)
         stderr_task = asyncio.create_task(self._consume_stderr(process, task_id, file_id))
-        block: dict[str, str] = {}
-        last_persist = 0.0
-        assert process.stdout is not None
-        while line := await process.stdout.readline():
-            text = line.decode(errors="replace").strip()
-            if "=" not in text:
-                continue
-            key, value = text.split("=", 1)
-            block[key] = value
-            if key == "progress":
-                now = time.monotonic()
-                progress = parse_progress_block(block, duration_ms)
-                persist = now - last_persist >= self.settings.progress_persist_seconds or value == "end"
-                await self._progress(task_id, file_id, progress, persist=persist)
-                if persist:
-                    last_persist = now
-                block = {}
-        return_code = await process.wait()
-        stderr_tail = await stderr_task
-        self._active_transcode = None
-        return return_code, stderr_tail
+        try:
+            block: dict[str, str] = {}
+            last_persist = 0.0
+            assert process.stdout is not None
+            while line := await process.stdout.readline():
+                text = line.decode(errors="replace").strip()
+                if "=" not in text:
+                    continue
+                key, value = text.split("=", 1)
+                block[key] = value
+                if key == "progress":
+                    now = time.monotonic()
+                    progress = parse_progress_block(block, duration_ms)
+                    persist = now - last_persist >= self.settings.progress_persist_seconds or value == "end"
+                    await self._progress(task_id, file_id, progress, persist=persist)
+                    if persist:
+                        last_persist = now
+                    block = {}
+            return_code = await process.wait()
+            stderr_tail = await stderr_task
+            return return_code, stderr_tail
+        finally:
+            # Progress persistence or cancellation can abort the read loop; never leave
+            # FFmpeg running without an owner or the stderr reader dangling.
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+            if not stderr_task.done():
+                stderr_task.cancel()
+            await asyncio.gather(stderr_task, return_exceptions=True)
+            self._active_transcode = None
 
     @staticmethod
     def _summarize_transcode_error(exc: Exception) -> str:
@@ -841,7 +906,7 @@ class Scheduler:
 
     def _upload_queued_count(self) -> int:
         with self.sessions() as session:
-            return int(session.scalar(select(func.count()).select_from(TaskFile).where(TaskFile.stage == FileStage.UPLOAD_QUEUED.value)) or 0)
+            return self._active_upload_queued_count(session)
 
     def _task_id_for_file(self, item_id: str) -> str | None:
         with self.sessions() as session:

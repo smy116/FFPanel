@@ -21,6 +21,7 @@ VIDEO_EXTENSIONS = {
     ".flv", ".wmv", ".mpg", ".mpeg", ".vob", ".ogv", ".rm", ".rmvb", ".3gp",
 }
 SUBTITLE_EXTENSIONS = {".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx"}
+HARDLINK_UNSUPPORTED_ERRNOS = {errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS}
 
 
 class StorageError(RuntimeError):
@@ -367,7 +368,17 @@ class StorageService:
         except OSError as exc:
             if exc.errno == errno.EXDEV:
                 raise StorageError("atomic_commit_unavailable", "临时文件与目标文件不在同一文件系统") from exc
-            raise
+            if exc.errno not in HARDLINK_UNSUPPORTED_ERRNOS:
+                raise
+            # Network filesystems such as CIFS/SMB may not support hard links. Fall back to
+            # check-then-rename; the process lock keeps FFPanel the only writer of .part files.
+            if final_path.exists():
+                raise StorageError("output_conflict", f"目标文件已存在：{final_path}") from exc
+            try:
+                os.rename(temp_path, final_path)
+            except FileExistsError as rename_exc:
+                raise StorageError("output_conflict", f"目标文件已存在：{final_path}") from rename_exc
+            return
         temp_path.unlink()
 
     @staticmethod

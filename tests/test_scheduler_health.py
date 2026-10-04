@@ -1,4 +1,7 @@
 import asyncio
+import sys
+import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -94,3 +97,82 @@ def test_remote_output_pauses_with_one_queued_artifact(settings, monkeypatch) ->
             session.commit()
 
         assert next_transcode(app.state.scheduler) == pending_id
+
+
+def test_stopped_task_upload_queue_does_not_block_other_remote_tasks(settings, monkeypatch) -> None:
+    next_transcode = Scheduler._next_transcode_id
+    monkeypatch.setattr(Scheduler, "_next_transcode_id", lambda self: None)
+    monkeypatch.setattr(Scheduler, "_next_transfer", lambda self: None)
+    app = create_app(settings)
+    params = TranscodeParams().model_dump(mode="json", by_alias=True)
+    source = {"kind": "local", "path": str(settings.allowed_local_roots[0])}
+    destination = {"kind": "rclone", "remote": "media", "path": "encoded"}
+    with TestClient(app):
+        with app.state.sessions() as session:
+            stopped = Task(
+                name="stopped", status="stopped", stop_requested=True, total_files=1,
+                source_json=source, destination_json=destination, requested_params_json=params,
+            )
+            stopped.files = [TaskFile(relative_path="parked.mkv", stage="upload_queued")]
+            active = Task(
+                name="active", status="queued", total_files=1,
+                source_json=source, destination_json=destination, requested_params_json=params,
+            )
+            pending = TaskFile(relative_path="next.mkv", stage="pending")
+            active.files = [pending]
+            session.add_all([stopped, active])
+            session.commit()
+            pending_id = pending.id
+
+        assert next_transcode(app.state.scheduler) == pending_id
+        assert app.state.scheduler.system_status()["uploadQueued"] == 0
+
+
+def test_transient_loop_error_does_not_kill_worker(settings, monkeypatch) -> None:
+    calls = {"count": 0}
+
+    def flaky(self):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise SQLAlchemyError("database is locked")
+
+    monkeypatch.setattr(Scheduler, "loop_error_backoff_seconds", 0.01)
+    monkeypatch.setattr(Scheduler, "_next_transcode_id", flaky)
+    with TestClient(create_app(settings)) as client:
+        deadline = time.monotonic() + 5
+        while calls["count"] < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert calls["count"] >= 2
+        assert client.get("/healthz").status_code == 200
+
+
+async def test_ffmpeg_is_killed_when_progress_handling_fails(settings, monkeypatch) -> None:
+    from ffpanel.db import create_db_engine, create_session_factory
+    from ffpanel.storage import StorageService
+
+    real_settings = settings.model_copy(update={"mock_media": False})
+    settings.ensure_directories()
+    sessions = create_session_factory(create_db_engine(settings.db_url))
+    scheduler = Scheduler(real_settings, sessions, StorageService(real_settings), EventBus())
+    spawned: list[asyncio.subprocess.Process] = []
+    spawn = asyncio.create_subprocess_exec
+
+    async def record(*args, **kwargs):
+        process = await spawn(*args, **kwargs)
+        spawned.append(process)
+        return process
+
+    async def broken_progress(*_args, **_kwargs):
+        raise RuntimeError("progress persistence failed")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", record)
+    monkeypatch.setattr(scheduler, "_progress", broken_progress)
+    script = "import sys, time; print('progress=continue', flush=True); time.sleep(30)"
+
+    with pytest.raises(RuntimeError, match="progress persistence failed"):
+        await scheduler._run_ffmpeg(
+            "task", "file", [sys.executable, "-c", script], None, Path("in.mkv"), Path("out.mkv")
+        )
+
+    assert spawned and spawned[0].returncode is not None
+    assert scheduler._active_transcode is None

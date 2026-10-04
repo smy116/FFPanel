@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import errno
+import os
 from pathlib import Path
 
 import pytest
@@ -71,3 +73,50 @@ def test_scan_token_is_single_use(settings, tmp_path: Path) -> None:
     with pytest.raises(StorageError, match="失效"):
         registry.consume(record.token, source, "none")
 
+
+
+@pytest.mark.parametrize("code", ["EPERM", "EOPNOTSUPP"])
+def test_commit_local_falls_back_to_rename_without_hard_links(tmp_path: Path, monkeypatch, code: str) -> None:
+    def no_link(*_args, **_kwargs):
+        raise OSError(getattr(errno, code), "hard links unsupported")
+
+    monkeypatch.setattr(os, "link", no_link)
+    temp = tmp_path / ".ffpanel-movie-abc.part.mkv"
+    final = tmp_path / "out" / "movie.mkv"
+    temp.write_bytes(b"artifact")
+
+    StorageService.commit_local(temp, final)
+
+    assert final.read_bytes() == b"artifact"
+    assert not temp.exists()
+
+
+def test_commit_local_rename_fallback_never_overwrites(tmp_path: Path, monkeypatch) -> None:
+    def no_link(*_args, **_kwargs):
+        raise OSError(errno.EPERM, "hard links unsupported")
+
+    monkeypatch.setattr(os, "link", no_link)
+    temp = tmp_path / ".ffpanel-movie-abc.part.mkv"
+    final = tmp_path / "movie.mkv"
+    temp.write_bytes(b"artifact")
+    final.write_bytes(b"existing")
+
+    with pytest.raises(StorageError) as error:
+        StorageService.commit_local(temp, final)
+
+    assert error.value.code == "output_conflict"
+    assert final.read_bytes() == b"existing"
+    assert temp.exists()
+
+
+def test_commit_local_still_rejects_other_link_errors(tmp_path: Path, monkeypatch) -> None:
+    def no_space(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "no space")
+
+    monkeypatch.setattr(os, "link", no_space)
+    temp = tmp_path / "temp.mkv"
+    temp.write_bytes(b"artifact")
+
+    with pytest.raises(OSError):
+        StorageService.commit_local(temp, tmp_path / "movie.mkv")
+    assert temp.exists()

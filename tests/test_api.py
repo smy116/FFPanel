@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import time
 from pathlib import Path
 
@@ -114,6 +115,25 @@ def test_basic_auth_protects_ui_and_api(tmp_path: Path) -> None:
         assert unauthorized.json()["requestId"]
         assert client.get("/api/v1/snapshot", auth=("operator", "secret")).status_code == 200
         assert client.get("/healthz").status_code == 200
+
+
+def test_basic_auth_accepts_non_ascii_credentials(tmp_path: Path) -> None:
+    media = tmp_path / "media"
+    media.mkdir()
+    settings = Settings(
+        config_dir=tmp_path / "config", cache_dir=tmp_path / "cache", local_roots=str(media),
+        database_url=f"sqlite:///{(tmp_path / 'config' / 'auth.db').as_posix()}", mock_media=True,
+        auth_enabled=True, auth_username="管理员", auth_password="密码123",
+    )
+
+    def header(username: str, password: str) -> dict[str, str]:
+        token = base64.b64encode(f"{username}:{password}".encode()).decode()
+        return {"Authorization": f"Basic {token}"}
+
+    with TestClient(create_app(settings)) as client:
+        assert client.get("/api/v1/snapshot", headers=header("管理员", "密码123")).status_code == 200
+        assert client.get("/api/v1/snapshot", headers=header("管理员", "错误")).status_code == 401
+        assert client.get("/api/v1/snapshot", headers=header("operator", "密码123")).status_code == 401
 
 
 def test_startup_marks_active_work_interrupted(settings: Settings, tmp_path: Path) -> None:
