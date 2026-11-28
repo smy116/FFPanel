@@ -7,22 +7,25 @@ COPY web/ ./
 RUN npm run build
 
 FROM debian:bookworm AS media-build
-ARG FFMPEG_ROCKCHIP_REF=d90e3a1c18d7929383cf88c1b3da2e2d1c966cbf
-ARG MPP_REF=a9380ef333102ac318628f83b5f7a460d377749e
+ARG FFMPEG_ROCKCHIP_REF=3214b34b1ab3deebe0ffe071b8441943c2474798
+ARG MPP_REF=848b885f95587994a53216e435f650041a894e31
 ARG RGA_REF=1d330cc28551943bed3380261a5a9c6fbd58ff53
 RUN apt-get update && apt-get install -y --no-install-recommends \
     autoconf automake build-essential ca-certificates cmake git libdrm-dev libx264-dev libx265-dev \
     meson nasm ninja-build pkg-config yasm && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
-RUN git clone https://gitee.com/nyanmisaka/mpp.git && cd mpp && git checkout "$MPP_REF" && \
+RUN git init mpp && cd mpp && git fetch --depth 1 https://github.com/nyanmisaka/rk-mirrors.git "$MPP_REF" && \
+    git checkout --detach FETCH_HEAD && \
     cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_TEST=OFF && \
     cmake --build build -j"$(nproc)" && DESTDIR=/opt/media cmake --install build
-RUN git clone https://gitee.com/nyanmisaka/rga.git rkrga && cd rkrga && git checkout "$RGA_REF" && cd .. && \
+RUN git init rkrga && cd rkrga && git fetch --depth 1 https://github.com/nyanmisaka/rk-mirrors.git "$RGA_REF" && \
+    git checkout --detach FETCH_HEAD && cd .. && \
     meson setup rkrga rkrga_build --prefix=/usr --libdir=lib --buildtype=release --default-library=shared \
       -Dcpp_args=-fpermissive -Dlibdrm=false -Dlibrga_demo=false && \
     DESTDIR=/opt/media ninja -C rkrga_build install
 ENV PKG_CONFIG_PATH=/opt/media/usr/lib/pkgconfig:/opt/media/usr/lib/aarch64-linux-gnu/pkgconfig
-RUN git clone https://github.com/nyanmisaka/ffmpeg-rockchip.git ffmpeg && cd ffmpeg && git checkout "$FFMPEG_ROCKCHIP_REF" && \
+RUN git init ffmpeg && cd ffmpeg && git fetch --depth 1 https://github.com/nyanmisaka/ffmpeg-rockchip.git "$FFMPEG_ROCKCHIP_REF" && \
+    git checkout --detach FETCH_HEAD && \
     ./configure --prefix=/usr --enable-gpl --enable-version3 --enable-libdrm --enable-rkmpp --enable-rkrga \
       --enable-libx264 --enable-libx265 --extra-cflags=-I/opt/media/usr/include \
       --extra-ldflags="-L/opt/media/usr/lib -L/opt/media/usr/lib/aarch64-linux-gnu" && \
