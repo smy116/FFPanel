@@ -140,6 +140,17 @@ def test_rockchip_source_codec_aliases(codec: str) -> None:
     )
 
 
+def test_rockchip_non_orthogonal_rotation_raises_media_error_for_fallback() -> None:
+    backend = RockchipBackend()
+    with pytest.raises(MediaError, match="45") as caught:
+        backend.plan_video(
+            request(transform=True, rotation=45),
+            registry.profiles["mpp_mpp"],
+            backend.probe(inventory()),
+        )
+    assert caught.value.code == "hardware_transform_unavailable"
+
+
 class TestBackend:
     __test__ = False
     id = "test"

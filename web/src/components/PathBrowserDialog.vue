@@ -14,20 +14,37 @@ const error = ref('')
 const normalized = computed<StorageLocation>(() => ({ ...props.location, path: current.value }))
 
 watch(() => props.open, (value) => {
-  if (value) { current.value = props.location.path; void load() }
+  if (value) { current.value = props.location.path; void load(true) }
 })
 
-async function load() {
+function parentPath(value: string): string | null {
+  const parts = value.replace(/\\/g, '/').replace(/\/+$/, '').split('/')
+  if (props.location.kind === 'rclone') return parts.slice(0, -1).join('/')
+  if (parts.length <= 2) return null
+  return parts.slice(0, -1).join('/') || '/'
+}
+
+async function load(fallbackToParent = false) {
   loading.value = true; error.value = ''
   try { entries.value = await api.browse(normalized.value) }
-  catch (reason) { error.value = reason instanceof Error ? reason.message : '目录读取失败'; entries.value = [] }
-  finally { loading.value = false }
+  catch (reason) {
+    const code = (reason as Error & { code?: string })?.code
+    if (fallbackToParent && props.location.kind === 'local' && (code === 'path_not_found' || code === 'path_not_directory')) {
+      const nextParent = parentPath(current.value)
+      if (nextParent && nextParent !== current.value) {
+        current.value = nextParent
+        await load(true)
+        return
+      }
+    }
+    error.value = reason instanceof Error ? reason.message : '目录读取失败'
+    entries.value = []
+  } finally { loading.value = false }
 }
 function openEntry(entry: BrowseEntry) { if (entry.isDir) { current.value = entry.path; void load() } }
 function parent() {
-  const parts = current.value.replace(/\\/g, '/').replace(/\/$/, '').split('/')
-  if (props.location.kind === 'rclone') current.value = parts.slice(0, -1).join('/')
-  else current.value = parts.length <= 2 ? current.value : parts.slice(0, -1).join('/') || '/'
+  const nextParent = parentPath(current.value)
+  if (nextParent !== null) current.value = nextParent
   void load()
 }
 </script>

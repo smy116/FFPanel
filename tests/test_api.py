@@ -74,6 +74,39 @@ def test_same_source_destination_is_rejected(settings: Settings, tmp_path: Path)
         assert response.json()["code"] == "same_source_destination"
 
 
+def test_destination_inside_source_is_rejected(settings: Settings, tmp_path: Path) -> None:
+    media = tmp_path / "media"
+    source = media / "library"
+    nested = source / "encoded"
+    source.mkdir(parents=True)
+    (source / "one.mp4").write_bytes(b"video")
+    with TestClient(create_app(settings)) as client:
+        scan = client.post(
+            "/api/v1/storage/scan",
+            json={"source": {"kind": "local", "path": str(source)}, "companionFilePolicy": "none"},
+        ).json()
+        payload = request_payload(media, scan["scanToken"])
+        payload["source"]["path"] = str(source)
+        payload["destination"]["path"] = str(nested)
+        response = client.post("/api/v1/tasks", json=payload)
+        assert response.status_code == 409
+        assert response.json()["code"] == "overlapping_source_destination"
+
+
+def test_browse_and_scan_missing_local_subdir_return_422_json(settings: Settings, tmp_path: Path) -> None:
+    missing = tmp_path / "media" / "incoming"
+    with TestClient(create_app(settings)) as client:
+        browse = client.post("/api/v1/storage/browse", json={"location": {"kind": "local", "path": str(missing)}})
+        assert browse.status_code == 422
+        assert browse.json()["code"] == "path_not_found"
+        scan = client.post(
+            "/api/v1/storage/scan",
+            json={"source": {"kind": "local", "path": str(missing)}, "companionFilePolicy": "none"},
+        )
+        assert scan.status_code == 422
+        assert scan.json()["code"] == "path_not_found"
+
+
 def test_unconfigured_remote_destination_is_rejected(settings: Settings, tmp_path: Path) -> None:
     media = tmp_path / "media"
     source = media / "input"
@@ -181,3 +214,90 @@ def test_retry_commits_valid_local_checkpoint(settings: Settings, tmp_path: Path
         assert response.status_code == 200, response.text
         assert response.json()["status"] == "completed"
         assert (destination / "movie.mp4").read_bytes() == b"complete-artifact"
+
+
+def test_delete_task_cleans_local_part_files_logs_and_publishes_deleted_event(settings: Settings, tmp_path: Path, monkeypatch) -> None:
+    from ffpanel.events import EventBus
+
+    media = tmp_path / "media"
+    source = media / "input"
+    destination = media / "output"
+    source.mkdir(parents=True)
+    destination.mkdir()
+    part_file = destination / ".ffpanel-movie-12345678.part.mp4"
+    part_file.write_bytes(b"incomplete-part")
+    completed_file = destination / "done.mp4"
+    completed_file.write_bytes(b"completed-output")
+
+    published: list[tuple[str, dict]] = []
+    original_publish = EventBus.publish
+
+    async def capture(self, event_type: str, payload: dict, **kwargs):
+        published.append((event_type, payload))
+        return await original_publish(self, event_type, payload, **kwargs)
+
+    monkeypatch.setattr(EventBus, "publish", capture)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        with app.state.sessions() as session:
+            task = Task(
+                name="cleanup",
+                status=TaskStatus.STOPPED.value,
+                source_json={"kind": "local", "path": str(source)},
+                destination_json={"kind": "local", "path": str(destination)},
+                requested_params_json={
+                    "hardwareMode": "cpu_cpu", "videoCodec": "h264", "container": "mp4",
+                    "height": 720, "bitrateKbps": 2000, "smartBitrateCap": True,
+                    "frameRate": "source", "rateControl": "vbr", "audioStrategy": "copy", "subtitleStrategy": "auto",
+                },
+                total_files=2,
+            )
+            task.files = [
+                TaskFile(relative_path="movie.mkv", stage=FileStage.INTERRUPTED.value, temp_output_path=str(part_file)),
+                TaskFile(
+                    relative_path="done.mkv", stage=FileStage.COMPLETED.value,
+                    completed_artifact_path=str(completed_file), final_output_path="done.mp4",
+                    artifact_size=completed_file.stat().st_size,
+                ),
+            ]
+            session.add(task)
+            session.commit()
+            task_id = task.id
+
+        client.portal.call(app.state.events.log, task_id, "info", "diagnostic line")
+        assert len(app.state.events.recent_logs(task_id)) == 1
+        published.clear()
+
+        response = client.delete(f"/api/v1/tasks/{task_id}")
+        assert response.status_code == 204
+        assert not part_file.exists()
+        assert completed_file.read_bytes() == b"completed-output"
+        assert app.state.events.recent_logs(task_id) == []
+        assert any(kind == "task.deleted" and payload == {"id": task_id} for kind, payload in published)
+        assert not any(kind == "task.state" for kind, _ in published)
+
+
+def test_spa_fallback_does_not_swallow_unknown_api_routes_and_applies_log_level(
+    settings: Settings,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import logging
+
+    import ffpanel.main as main_module
+
+    fake_pkg = tmp_path / "pkg"
+    static_dir = fake_pkg / "static"
+    static_dir.mkdir(parents=True)
+    (static_dir / "index.html").write_text("<html>SPA</html>", encoding="utf-8")
+    monkeypatch.setattr(main_module, "__file__", str(fake_pkg / "main.py"))
+
+    debug_settings = settings.model_copy(update={"log_level": "DEBUG"})
+    with TestClient(main_module.create_app(debug_settings)) as client:
+        assert logging.getLogger("ffpanel").level == logging.DEBUG
+        missing_api = client.get("/api/v1/does-not-exist")
+        assert missing_api.status_code == 404
+        assert missing_api.json()["code"] == "not_found"
+        spa_page = client.get("/tasks")
+        assert spa_page.status_code == 200
+        assert "SPA" in spa_page.text

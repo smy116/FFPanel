@@ -4,7 +4,7 @@ import { api } from '../api'
 import { useTasksStore } from './tasks'
 import type { EventEnvelope, Snapshot, Task } from '../types'
 
-vi.mock('../api', () => ({ api: { snapshot: vi.fn() } }))
+vi.mock('../api', () => ({ api: { snapshot: vi.fn(), remove: vi.fn() } }))
 
 const task = (version: number, status: Task['status'] = 'queued'): Task => ({
   id: 'task-1', name: 'Demo', status,
@@ -88,6 +88,52 @@ describe('task SSE merge', () => {
     expect(store.tasks[0]?.status).toBe('completed')
     expect(store.tasks[0]?.version).toBe(3)
     expect(store.loading).toBe(false)
+  })
+
+  it('clears active slot files when task.state clears current file ids and tracks companion uploads', () => {
+    const store = useTasksStore()
+    const current = task(2, 'running')
+    current.currentTranscodeFileId = 'file-1'
+    current.activeTranscodeFile = { id: 'file-1', taskId: 'task-1', relativePath: 'movie.mkv', stage: 'transcoding', attempt: 1, sourceSize: 1, finalOutputPath: null, artifactSize: null, progress: null, ffmpegOutput: null, lastError: null, lastExitCode: null, version: 2, startedAt: null, finishedAt: null, updatedAt: '' }
+    current.currentUploadFileId = 'sub-1'
+    store.tasks = [current]
+
+    store.mergeEvent({
+      id: '3', type: 'companion.state', version: 2, taskId: 'task-1', fileId: 'sub-1', updatedAt: '',
+      payload: { id: 'sub-1', taskId: 'task-1', relativePath: 'movie.srt', category: 'subtitle', stage: 'copying', attempt: 1, sourceSize: 1, finalOutputPath: null, lastError: null, version: 2, updatedAt: '' },
+    } as EventEnvelope)
+    expect(store.tasks[0]?.activeUploadFile?.id).toBe('sub-1')
+
+    const finished = task(3, 'running')
+    finished.currentTranscodeFileId = null
+    finished.currentUploadFileId = null
+    store.mergeEvent({ id: '4', type: 'task.state', version: 3, taskId: 'task-1', fileId: null, updatedAt: '', payload: finished } as EventEnvelope)
+    expect(store.tasks[0]?.activeTranscodeFile).toBeNull()
+    expect(store.tasks[0]?.activeUploadFile).toBeNull()
+  })
+
+  it('prevents deleted tasks from resurrecting via late SSE events and updates metrics', async () => {
+    vi.mocked(api.remove).mockResolvedValueOnce(undefined as never)
+    const store = useTasksStore()
+    store.tasks = [task(2, 'queued')]
+    store.updateTaskMetrics()
+    expect(store.metrics.queuedTasks).toBe(1)
+
+    await store.remove('task-1')
+    expect(store.tasks).toHaveLength(0)
+    expect(store.metrics.queuedTasks).toBe(0)
+
+    store.mergeEvent({ id: '5', type: 'task.state', version: 3, taskId: 'task-1', fileId: null, updatedAt: '', payload: task(3, 'stopped') } as EventEnvelope)
+    expect(store.tasks).toHaveLength(0)
+
+    // Another tab receiving task.deleted removes the task cleanly.
+    const second = task(1, 'queued')
+    second.id = 'task-2'
+    store.tasks = [second]
+    store.updateTaskMetrics()
+    store.mergeEvent({ id: '6', type: 'task.deleted', version: 2, taskId: 'task-2', fileId: null, updatedAt: '', payload: { id: 'task-2' } } as EventEnvelope)
+    expect(store.tasks).toHaveLength(0)
+    expect(store.metrics.queuedTasks).toBe(0)
   })
 })
 

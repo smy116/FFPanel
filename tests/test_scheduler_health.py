@@ -10,7 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ffpanel.events import EventBus
 from ffpanel.main import create_app
-from ffpanel.models import Task, TaskFile
+from ffpanel.models import CompanionFile, Task, TaskFile
 from ffpanel.scheduler import Scheduler
 from ffpanel.schemas import TranscodeParams
 
@@ -176,3 +176,103 @@ async def test_ffmpeg_is_killed_when_progress_handling_fails(settings, monkeypat
 
     assert spawned and spawned[0].returncode is not None
     assert scheduler._active_transcode is None
+
+
+def test_queued_task_companions_do_not_run_while_earlier_task_is_running(settings, monkeypatch) -> None:
+    next_transfer = Scheduler._next_transfer
+    monkeypatch.setattr(Scheduler, "_next_transcode_id", lambda self: None)
+    monkeypatch.setattr(Scheduler, "_next_transfer", lambda self: None)
+    app = create_app(settings)
+    params = TranscodeParams().model_dump(mode="json", by_alias=True)
+    source = {"kind": "local", "path": str(settings.allowed_local_roots[0])}
+    destination = {"kind": "local", "path": str(settings.allowed_local_roots[0] / "out")}
+    with TestClient(app):
+        with app.state.sessions() as session:
+            running = Task(
+                name="running", status="running", total_files=1,
+                source_json=source, destination_json=destination, requested_params_json=params,
+            )
+            running.files = [TaskFile(relative_path="a.mkv", stage="transcoding")]
+            queued_with_video = Task(
+                name="queued-video", status="queued", total_files=1, companion_total=1,
+                source_json=source, destination_json=destination, requested_params_json=params,
+            )
+            queued_with_video.files = [TaskFile(relative_path="b.mkv", stage="pending")]
+            queued_with_video.companions = [CompanionFile(relative_path="b.srt", category="subtitle", stage="pending")]
+            session.add_all([running, queued_with_video])
+            session.commit()
+
+        assert next_transfer(app.state.scheduler) is None
+
+        # Once a task's videos are done (no pending videos left), its pending companions can finish.
+        with app.state.sessions() as session:
+            done_videos = Task(
+                name="queued-companions-only", status="queued", total_files=1, companion_total=1,
+                source_json=source, destination_json=destination, requested_params_json=params,
+            )
+            done_videos.files = [TaskFile(relative_path="c.mkv", stage="completed")]
+            companion = CompanionFile(relative_path="c.srt", category="subtitle", stage="pending")
+            done_videos.companions = [companion]
+            session.add(done_videos)
+            session.commit()
+            companion_id = companion.id
+
+        assert next_transfer(app.state.scheduler) == ("companion", companion_id)
+
+
+def test_remote_output_conflict_fails_before_download_and_valid_cache_is_reused(settings, monkeypatch) -> None:
+    monkeypatch.setattr(Scheduler, "_next_transcode_id", lambda self: None)
+    monkeypatch.setattr(Scheduler, "_next_transfer", lambda self: None)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        downloads: list[str] = []
+
+        async def fake_download(_source, relative_path: str, destination: Path, **_kwargs) -> None:
+            downloads.append(relative_path)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(b"remote-video")
+
+        async def exists_true(*_args, **_kwargs) -> bool:
+            return True
+
+        monkeypatch.setattr(app.state.storage, "download", fake_download)
+        monkeypatch.setattr(app.state.storage, "exists", exists_true)
+        with app.state.sessions() as session:
+            task = Task(
+                name="remote-conflict",
+                status="queued",
+                total_files=1,
+                source_json={"kind": "rclone", "remote": "src", "path": "in"},
+                destination_json={"kind": "rclone", "remote": "dst", "path": "out"},
+                requested_params_json=TranscodeParams(hardware_mode="cpu_cpu").model_dump(mode="json", by_alias=True),
+            )
+            item = TaskFile(relative_path="movie.mkv", stage="pending", source_size=len(b"remote-video"))
+            task.files = [item]
+            session.add(task)
+            session.commit()
+            task_id = task.id
+            item_id = item.id
+
+        client.portal.call(app.state.scheduler._process_transcode, item_id)
+        assert downloads == []
+
+        # Now pre-populate input cache with matching source_size and allow transcode.
+        cache_input = settings.cache_dir / "tasks" / task_id / "input" / "movie.mkv"
+        cache_input.parent.mkdir(parents=True, exist_ok=True)
+        cache_input.write_bytes(b"remote-video")
+        async def exists_false(*_args, **_kwargs) -> bool:
+            return False
+
+        monkeypatch.setattr(app.state.storage, "exists", exists_false)
+        with app.state.sessions() as session:
+            file_row = session.get(TaskFile, item_id)
+            assert file_row is not None
+            file_row.stage = "pending"
+            file_row.task.status = "queued"
+            session.commit()
+        client.portal.call(app.state.scheduler._process_transcode, item_id)
+        assert downloads == []
+        with app.state.sessions() as session:
+            file_row = session.get(TaskFile, item_id)
+            assert file_row is not None
+            assert file_row.stage == "upload_queued"

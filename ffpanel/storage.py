@@ -93,10 +93,28 @@ class StorageService:
 
     def validate_local(self, value: str, *, allow_missing: bool = False) -> Path:
         raw = Path(value)
-        candidate = raw.resolve(strict=not allow_missing)
+        try:
+            candidate = raw.resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise StorageError("path_invalid", f"本地路径无效：{value}") from exc
         if not any(candidate == root or root in candidate.parents for root in self.settings.allowed_local_roots):
             raise StorageError("path_forbidden", f"本地路径必须位于允许的媒体目录中：{value}")
+        if not allow_missing:
+            try:
+                exists = candidate.exists()
+            except OSError as exc:
+                raise StorageError("path_invalid", f"无法访问本地路径：{value}") from exc
+            if not exists:
+                raise StorageError("path_not_found", f"本地路径不存在：{value}")
         return candidate
+
+    @staticmethod
+    def _is_within_base(path: Path, base: Path) -> bool:
+        try:
+            resolved = path.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return False
+        return resolved == base or base in resolved.parents
 
     @staticmethod
     def validate_relative(relative_path: str) -> str:
@@ -177,17 +195,35 @@ class StorageService:
             path = self.local_path(location)
             if not path.is_dir():
                 raise StorageError("path_not_directory", "所选本地路径不是目录")
-            return [
-                {
-                    "name": entry.name,
-                    "path": str(entry),
-                    "isDir": entry.is_dir(),
-                    "size": entry.stat().st_size if entry.is_file() else None,
-                    "modifiedAt": datetime.fromtimestamp(entry.stat().st_mtime, UTC).isoformat(),
-                }
-                for entry in sorted(path.iterdir(), key=lambda item: (not item.is_dir(), item.name.lower()))
-                if not entry.name.startswith(".ffpanel-")
-            ]
+            try:
+                raw_entries = list(path.iterdir())
+            except OSError as exc:
+                raise StorageError("path_unreadable", f"无法读取目录：{location.path}") from exc
+            items: list[dict[str, Any]] = []
+            for entry in raw_entries:
+                if entry.name.startswith(".ffpanel-"):
+                    continue
+                try:
+                    resolved = entry.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    continue
+                if not any(resolved == root or root in resolved.parents for root in self.settings.allowed_local_roots):
+                    continue
+                try:
+                    entry_stat = resolved.stat()
+                except OSError:
+                    continue
+                is_dir = resolved.is_dir()
+                items.append(
+                    {
+                        "name": entry.name,
+                        "path": str(entry),
+                        "isDir": is_dir,
+                        "size": entry_stat.st_size if resolved.is_file() else None,
+                        "modifiedAt": datetime.fromtimestamp(entry_stat.st_mtime, UTC).isoformat(),
+                    }
+                )
+            return sorted(items, key=lambda item: (not item["isDir"], str(item["name"]).lower()))
 
         await self.validate_remote(location)
         result = await self._run_json([
@@ -215,11 +251,26 @@ class StorageService:
                 raise StorageError("path_not_found", "输入路径不存在")
             entries: list[ScanEntry] = []
             for current, directories, files in os.walk(root):
-                directories[:] = [name for name in directories if not name.startswith(".ffpanel-")]
+                directories[:] = [
+                    name for name in directories
+                    if not name.startswith(".ffpanel-")
+                    and self._is_within_base(Path(current) / name, root)
+                ]
                 for name in files:
+                    if name.startswith(".ffpanel-"):
+                        continue
                     path = Path(current) / name
+                    try:
+                        resolved = path.resolve(strict=True)
+                    except (OSError, RuntimeError):
+                        continue
+                    if resolved != root and root not in resolved.parents:
+                        continue
+                    try:
+                        stat = resolved.stat()
+                    except OSError:
+                        continue
                     relative = path.relative_to(root).as_posix()
-                    stat = path.stat()
                     entries.append(self._entry(relative, stat.st_size, stat.st_mtime_ns))
             return sorted(entries, key=lambda entry: entry.relative_path.lower())
 
@@ -246,14 +297,35 @@ class StorageService:
         category = "video" if suffix in VIDEO_EXTENSIONS else "subtitle" if suffix in SUBTITLE_EXTENSIONS else "other"
         return ScanEntry(relative_path.replace("\\", "/"), size, mtime_ns, category)
 
+    async def rclone_source_ref(self, source: StorageLocation, relative_path: str) -> str:
+        rel = relative_path.strip("/")
+        base_name = PurePosixPath(source.path.strip("/")).name
+        if rel and "/" not in rel and base_name == rel:
+            info = await self.stat(source, "")
+            if info is not None and not info.get("isDir"):
+                return self.rclone_ref(source)
+        return self.rclone_ref(source, relative_path)
+
+    async def _cleanup_remote_temp(self, temp_ref: str) -> None:
+        try:
+            await self._run([
+                self.settings.rclone_path, "deletefile", temp_ref,
+                "--config", str(self.settings.rclone_config),
+            ])
+        except StorageError:
+            pass
+
     async def download(self, source: StorageLocation, relative_path: str, destination: Path, *, task_id: str | None = None) -> None:
         destination.parent.mkdir(parents=True, exist_ok=True)
         if source.kind == StorageKind.LOCAL:
-            shutil.copy2(self.local_path(source, relative_path), destination)
+            root = self.local_path(source)
+            src = root if root.is_file() else self.local_path(source, relative_path)
+            shutil.copy2(src, destination)
             return
         await self.validate_remote(source)
+        source_ref = await self.rclone_source_ref(source, relative_path)
         await self._run([
-            self.settings.rclone_path, "copyto", self.rclone_ref(source, relative_path), str(destination),
+            self.settings.rclone_path, "copyto", source_ref, str(destination),
             "--config", str(self.settings.rclone_config), "--no-traverse",
         ], lane="transcode", task_id=task_id)
 
@@ -293,19 +365,24 @@ class StorageService:
         final_ref = str(self.local_path(destination, relative_path, allow_missing=True)) if destination.kind == StorageKind.LOCAL else self.rclone_ref(destination, relative_path)
         if destination.kind == StorageKind.LOCAL:
             Path(temp_ref).parent.mkdir(parents=True, exist_ok=True)
-        await self._run([
-            self.settings.rclone_path, "copyto", source_ref, temp_ref, "--config", str(self.settings.rclone_config), "--no-traverse",
-        ], lane="transfer", task_id=task_id)
-        if cancel_check and cancel_check():
+        try:
+            await self._run([
+                self.settings.rclone_path, "copyto", source_ref, temp_ref, "--config", str(self.settings.rclone_config), "--no-traverse",
+            ], lane="transfer", task_id=task_id)
+            if cancel_check and cancel_check():
+                raise StorageError("task_stopped", "任务已停止")
+            if destination.kind == StorageKind.LOCAL:
+                self.commit_local(Path(temp_ref), Path(final_ref))
+            else:
+                await self._run([
+                    self.settings.rclone_path, "moveto", temp_ref, final_ref, "--config", str(self.settings.rclone_config), "--no-traverse", "--immutable",
+                ], lane="transfer", task_id=task_id)
+        except Exception:
             if destination.kind == StorageKind.LOCAL:
                 Path(temp_ref).unlink(missing_ok=True)
-            raise StorageError("task_stopped", "任务已停止")
-        if destination.kind == StorageKind.LOCAL:
-            self.commit_local(Path(temp_ref), Path(final_ref))
-        else:
-            await self._run([
-                self.settings.rclone_path, "moveto", temp_ref, final_ref, "--config", str(self.settings.rclone_config), "--no-traverse", "--immutable",
-            ], lane="transfer", task_id=task_id)
+            else:
+                await self._cleanup_remote_temp(temp_ref)
+            raise
         return final_ref
 
     async def upload_artifact(
@@ -324,14 +401,18 @@ class StorageService:
         temp_relative = self._temp_relative(relative_path, uuid.uuid4().hex[:10])
         temp_ref = self.rclone_ref(destination, temp_relative)
         final_ref = self.rclone_ref(destination, relative_path)
-        await self._run([
-            self.settings.rclone_path, "copyto", str(artifact), temp_ref, "--config", str(self.settings.rclone_config), "--no-traverse",
-        ], lane="transfer", task_id=task_id)
-        if cancel_check and cancel_check():
-            raise StorageError("task_stopped", "任务已停止")
-        await self._run([
-            self.settings.rclone_path, "moveto", temp_ref, final_ref, "--config", str(self.settings.rclone_config), "--no-traverse", "--immutable",
-        ], lane="transfer", task_id=task_id)
+        try:
+            await self._run([
+                self.settings.rclone_path, "copyto", str(artifact), temp_ref, "--config", str(self.settings.rclone_config), "--no-traverse",
+            ], lane="transfer", task_id=task_id)
+            if cancel_check and cancel_check():
+                raise StorageError("task_stopped", "任务已停止")
+            await self._run([
+                self.settings.rclone_path, "moveto", temp_ref, final_ref, "--config", str(self.settings.rclone_config), "--no-traverse", "--immutable",
+            ], lane="transfer", task_id=task_id)
+        except Exception:
+            await self._cleanup_remote_temp(temp_ref)
+            raise
         return final_ref
 
     async def exists(self, destination: StorageLocation, relative_path: str) -> bool:
@@ -351,7 +432,12 @@ class StorageService:
                 "--stat", "--config", str(self.settings.rclone_config),
             ])
             value = json.loads(output)
-            return {"size": value.get("Size"), "modifiedAt": value.get("ModTime"), "hashes": value.get("Hashes") or {}}
+            return {
+                "size": value.get("Size"),
+                "modifiedAt": value.get("ModTime"),
+                "isDir": bool(value.get("IsDir")),
+                "hashes": value.get("Hashes") or {},
+            }
         except StorageError as exc:
             missing_markers = ("not found", "directory not found", "object not found", "doesn't exist")
             if any(marker in str(exc).lower() for marker in missing_markers):

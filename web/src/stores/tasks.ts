@@ -1,7 +1,14 @@
 import { defineStore } from 'pinia'
 import { api } from '../api'
 import { mergeDetailEvent, type TaskDetails } from './taskDetails'
-import type { EventEnvelope, Metrics, SystemStatus, Task, TaskFile, TranscodeProgress } from '../types'
+import type { CompanionFile, EventEnvelope, Metrics, SystemStatus, Task, TaskFile, TranscodeProgress } from '../types'
+
+function applyTaskPatch(current: Task | undefined, incoming: Task): Task {
+  const merged: Task = current ? { ...current, ...incoming } : { ...incoming }
+  if (incoming.currentTranscodeFileId === null) merged.activeTranscodeFile = null
+  if (incoming.currentUploadFileId === null) merged.activeUploadFile = null
+  return merged
+}
 
 const EMPTY_SYSTEM: SystemStatus = {
   ffmpegVersion: null, ffprobeAvailable: false, rcloneAvailable: false,
@@ -17,6 +24,7 @@ export const useTasksStore = defineStore('tasks', {
     eventSource: null as EventSource | null, retryTimer: 0, retryAttempt: 0,
     snapshotRequest: 0,
     versions: {} as Record<string, number>,
+    deletedTasks: {} as Record<string, number>,
     details: {} as Record<string, TaskDetails>,
     detailRequests: {} as Record<string, number>,
     detailEvents: {} as Record<string, EventEnvelope[]>,
@@ -60,14 +68,16 @@ export const useTasksStore = defineStore('tasks', {
         if (this.snapshotRequest !== requestId) return
         const currentById = new Map(this.tasks.map((task) => [task.id, task]))
         const snapshotIds = new Set(data.tasks.map((task) => task.id))
-        const tasks = data.tasks.map((incoming) => {
-          const current = currentById.get(incoming.id)
-          return current && current.version >= incoming.version
-            ? { ...incoming, ...current }
-            : incoming
-        })
+        const tasks = data.tasks
+          .filter((incoming) => !(incoming.id in this.deletedTasks))
+          .map((incoming) => {
+            const current = currentById.get(incoming.id)
+            return current && current.version >= incoming.version
+              ? applyTaskPatch(incoming, current)
+              : incoming
+          })
         for (const current of this.tasks) {
-          if (snapshotIds.has(current.id)) continue
+          if (snapshotIds.has(current.id) || current.id in this.deletedTasks) continue
           const previousVersion = versionsAtStart.get(current.id)
           if (previousVersion === undefined || current.version > previousVersion) tasks.push(current)
         }
@@ -104,7 +114,7 @@ export const useTasksStore = defineStore('tasks', {
         void this.loadSnapshot()
         for (const taskId of Object.keys(this.details)) void this.loadDetails(taskId)
       }
-      const names = ['task.state', 'file.state', 'companion.state', 'transcode.progress', 'task.metrics', 'system.status', 'log.append']
+      const names = ['task.state', 'task.deleted', 'file.state', 'companion.state', 'transcode.progress', 'task.metrics', 'system.status', 'log.append']
       for (const name of names) source.addEventListener(name, (raw) => this.mergeEvent(JSON.parse((raw as MessageEvent).data)))
       source.onerror = () => {
         this.connected = false
@@ -123,6 +133,11 @@ export const useTasksStore = defineStore('tasks', {
         return
       }
       if (!event.taskId) return
+      if (event.type === 'task.deleted') {
+        this.dropTask(event.taskId, event.version || Number.MAX_SAFE_INTEGER)
+        return
+      }
+      if (event.taskId in this.deletedTasks) return
       const key = `${event.type}:${event.taskId}:${event.fileId || ''}`
       if (event.version && (this.versions[key] || 0) >= event.version) return
       if (event.version) this.versions[key] = event.version
@@ -136,8 +151,8 @@ export const useTasksStore = defineStore('tasks', {
         const incoming = event.payload as Task
         const previousStatus = index >= 0 ? this.tasks[index]?.status : undefined
         const previousRetryCount = index >= 0 ? this.tasks[index]?.retryCount : undefined
-        if (index < 0) this.tasks.unshift(incoming)
-        else if ((this.tasks[index]?.version || 0) <= incoming.version) this.tasks[index] = { ...this.tasks[index], ...incoming }
+        if (index < 0) this.tasks.unshift(applyTaskPatch(undefined, incoming))
+        else if ((this.tasks[index]?.version || 0) <= incoming.version) this.tasks[index] = applyTaskPatch(this.tasks[index], incoming)
         this.sortTasks()
         this.updateTaskMetrics()
         if (event.type === 'task.state' && details && previousRetryCount !== undefined && incoming.retryCount > previousRetryCount) {
@@ -155,6 +170,10 @@ export const useTasksStore = defineStore('tasks', {
         const task = this.tasks[index]
         if (task?.currentTranscodeFileId === item.id) task.activeTranscodeFile = item
         if (task?.currentUploadFileId === item.id) task.activeUploadFile = item
+      } else if (index >= 0 && event.type === 'companion.state') {
+        const item = event.payload as CompanionFile
+        const task = this.tasks[index]
+        if (task?.currentUploadFileId === item.id) task.activeUploadFile = item
       }
     },
     sortTasks() {
@@ -166,6 +185,17 @@ export const useTasksStore = defineStore('tasks', {
       this.metrics.completedTasks = this.tasks.filter((task) => task.status === 'completed').length
       this.metrics.completedVideos = this.tasks.reduce((total, task) => total + task.completedFiles, 0)
     },
+    dropTask(taskId: string, version = Number.MAX_SAFE_INTEGER) {
+      this.deletedTasks[taskId] = Math.max(this.deletedTasks[taskId] || 0, version)
+      this.tasks = this.tasks.filter((task) => task.id !== taskId)
+      delete this.details[taskId]
+      delete this.detailRequests[taskId]
+      delete this.detailEvents[taskId]
+      for (const key of Object.keys(this.versions)) {
+        if (key.includes(`:${taskId}:`)) delete this.versions[key]
+      }
+      this.updateTaskMetrics()
+    },
     async stop(taskId: string) { this.replaceTask(await api.stop(taskId)) },
     async retry(taskId: string) {
       this.replaceTask(await api.retry(taskId))
@@ -173,15 +203,15 @@ export const useTasksStore = defineStore('tasks', {
     },
     async remove(taskId: string) {
       await api.remove(taskId)
-      this.tasks = this.tasks.filter((task) => task.id !== taskId)
-      delete this.details[taskId]
-      delete this.detailRequests[taskId]
-      delete this.detailEvents[taskId]
+      this.dropTask(taskId)
     },
     replaceTask(task: Task) {
+      if (task.id in this.deletedTasks) return
       const index = this.tasks.findIndex((item) => item.id === task.id)
-      if (index < 0) this.tasks.unshift(task); else this.tasks[index] = { ...this.tasks[index], ...task }
+      if (index < 0) this.tasks.unshift(applyTaskPatch(undefined, task))
+      else this.tasks[index] = applyTaskPatch(this.tasks[index], task)
       this.sortTasks()
+      this.updateTaskMetrics()
     },
   },
 })

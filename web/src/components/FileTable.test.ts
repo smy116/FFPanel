@@ -55,5 +55,50 @@ describe('file table details', () => {
     expect(document.querySelector('.file-detail-scroll .file-detail-meta')).not.toBeNull()
     expect(document.querySelector('.file-detail-scroll .file-detail-path')).not.toBeNull()
     expect(document.querySelector('[id^="reka-dialog-description"]')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('maps nested backend source.video fields into Source column without bogus diff rows', async () => {
+    const nestedVideo: TaskFile = {
+      ...video,
+      parameterDecision: {
+        source: {
+          durationMs: 60_000,
+          formatBitrateKbps: 1400,
+          video: { codec: 'h264', width: 1280, height: 720, displayWidth: 1280, displayHeight: 720, bitrateKbps: 1400, fps: 30 },
+          audio: [{ codec: 'aac' }],
+          subtitles: [],
+        },
+        requested: {
+          hardwareMode: 'mpp_mpp', autoFallback: true, videoCodec: 'hevc', container: 'mp4',
+          height: 1080, bitrateKbps: 2000, smartBitrateCap: true, frameRate: 'source',
+          rateControl: 'vbr', audioStrategy: 'copy', subtitleStrategy: 'auto',
+        },
+        effective: {
+          hardwareMode: 'mpp_mpp', videoCodec: 'hevc', encoder: 'hevc_rkmpp', container: 'mp4',
+          width: 1280, height: 720, scaleRequired: false, transformRequired: false,
+          rotation: 0, normalizeSar: false, scaleFilter: null, bitrateKbps: 1400,
+          frameRate: 'source', rateControl: 'vbr', audioCodec: 'copy', subtitleCodec: null,
+        },
+        reasons: [
+          { field: 'height', code: 'resolution_not_upscaled', message: '源视频仅 720p，保持原分辨率' },
+          { field: 'bitrateKbps', code: 'smart_bitrate_cap', message: '源码率 1400 kbps 低于用户上限' },
+        ],
+        ffmpegArgv: ['ffmpeg', '-i', 'movie.mp4'],
+      },
+    }
+    const wrapper = mount(FileTable, { props: { files: [nestedVideo], companions: [companion] } })
+    await flushPromises()
+    await wrapper.find('.file-row').trigger('click')
+
+    const rows = Array.from(document.querySelectorAll('.decision-row')).map((row) =>
+      Array.from(row.children).map((cell) => cell.textContent?.trim()),
+    )
+    expect(rows).toContainEqual(['height', '720', '1080', '720'])
+    expect(rows).toContainEqual(['bitrateKbps', '1400', '2000', '1400'])
+    expect(rows.some((row) => row[0] === 'autoFallback')).toBe(false)
+    expect(rows.some((row) => row[0] === 'smartBitrateCap')).toBe(false)
+    expect(rows.some((row) => row[0] === 'audioStrategy')).toBe(false)
+    wrapper.unmount()
   })
 })

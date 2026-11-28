@@ -2,7 +2,7 @@
 services:
   ffpanel:
     container_name: ffpanel
-    image: ghcr.io/smy116/ffpanel:latest
+    image: ${FFPANEL_IMAGE:-ghcr.io/smy116/ffpanel:latest}
     restart: unless-stopped
     platform: linux/amd64
     environment:

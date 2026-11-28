@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 import psutil
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from .config import Settings
@@ -37,11 +37,17 @@ from .models import (
     utcnow,
 )
 from .schemas import HardwareMode, StorageKind, StorageLocation, TranscodeParams
-from .serialize import companion_dict, file_dict, task_dict
+from .serialize import companion_dict, file_dict, task_with_activity
 from .storage import StorageError, StorageService
 from .task_state import update_task_summary
 
 ACTIVE_TASK_STATUSES = {TaskStatus.QUEUED.value, TaskStatus.RUNNING.value}
+ACTIVE_FILE_STAGES = {
+    FileStage.DOWNLOADING.value,
+    FileStage.PROBING.value,
+    FileStage.TRANSCODING.value,
+    FileStage.UPLOADING.value,
+}
 
 
 def transcode_mode_chain(params: TranscodeParams) -> tuple[HardwareMode, ...]:
@@ -157,21 +163,29 @@ class Scheduler:
     async def recover(self) -> int:
         interrupted = 0
         with self.sessions() as session:
-            running_tasks = session.scalars(select(Task).where(Task.status == TaskStatus.RUNNING.value)).all()
-            for task in running_tasks:
+            active_tasks = self._tasks_with_active_work(session)
+            for task in active_tasks:
                 task.status = TaskStatus.INTERRUPTED.value
                 task.interrupted_reason = "unclean_shutdown"
                 task.current_transcode_file_id = None
                 task.current_upload_file_id = None
                 task.version += 1
                 for item in task.files:
-                    if item.stage in {FileStage.DOWNLOADING.value, FileStage.PROBING.value, FileStage.TRANSCODING.value, FileStage.UPLOADING.value}:
+                    if item.stage in ACTIVE_FILE_STAGES:
                         previous_stage = item.stage
                         item.stage = FileStage.INTERRUPTED.value
                         item.last_error = "FFPanel 进程退出，活动子进程已失效"
                         item.version += 1
-                        if item.temp_output_path and previous_stage != FileStage.UPLOADING.value:
+                        if (
+                            item.temp_output_path
+                            and previous_stage != FileStage.UPLOADING.value
+                            and (
+                                item.temp_output_path != item.completed_artifact_path
+                                or not self._artifact_valid(item)
+                            )
+                        ):
                             self._safe_unlink(Path(item.temp_output_path))
+                            item.temp_output_path = None
                 for companion in task.companions:
                     if companion.stage == CompanionStage.COPYING.value:
                         companion.stage = CompanionStage.INTERRUPTED.value
@@ -181,7 +195,7 @@ class Scheduler:
             session.commit()
         return interrupted
 
-    async def stop_task(self, task_id: str) -> bool:
+    async def stop_task(self, task_id: str, *, publish: bool = True) -> bool:
         with self.sessions() as session:
             task = session.get(Task, task_id)
             if not task:
@@ -210,11 +224,13 @@ class Scheduler:
                     process.kill()
                 await process.wait()
         await self.wait_task_idle(task_id)
+        if not publish:
+            return True
         with self.sessions() as session:
             task = session.get(Task, task_id)
             if not task:
                 return False
-            payload = task_dict(task)
+            payload = task_with_activity(task, session)
         await self.events.publish("task.state", payload, task_id=task_id, version=payload["version"])
         return True
 
@@ -332,10 +348,26 @@ class Scheduler:
                 .where(TaskFile.stage == FileStage.UPLOAD_QUEUED.value, Task.status.in_(ACTIVE_TASK_STATUSES), Task.stop_requested.is_(False))
                 .order_by(TaskFile.transcode_completed_at, TaskFile.created_at)
             )
+            has_pending_video = exists(
+                select(1).where(
+                    TaskFile.task_id == Task.id,
+                    TaskFile.stage == FileStage.PENDING.value,
+                )
+            )
+            # Only copy companions for tasks that are already running, or queued tasks
+            # whose videos are already done so queued tasks waiting behind another job
+            # are not prematurely promoted to running.
             companion = session.scalar(
                 select(CompanionFile)
                 .join(Task)
-                .where(CompanionFile.stage == CompanionStage.PENDING.value, Task.status.in_(ACTIVE_TASK_STATUSES), Task.stop_requested.is_(False))
+                .where(
+                    CompanionFile.stage == CompanionStage.PENDING.value,
+                    Task.stop_requested.is_(False),
+                    or_(
+                        Task.status == TaskStatus.RUNNING.value,
+                        (Task.status == TaskStatus.QUEUED.value) & ~has_pending_video,
+                    ),
+                )
                 .order_by(Task.created_at, CompanionFile.created_at)
             )
             if video and companion:
@@ -387,14 +419,23 @@ class Scheduler:
                 item.ffmpeg_output = None
                 item.version += 1
                 session.commit()
-                task_id, relative = task.id, item.relative_path
-                await self._publish_task_and_file(task, item)
+                task_id, relative, source_size = task.id, item.relative_path, item.source_size
+                await self._publish_task_and_file(session, task, item)
 
             cache_root = self.settings.cache_dir / "tasks" / task_id
+            output_relative = str(PurePosixPath(relative).with_suffix(f".{params.container}"))
+            if await self.storage.exists(destination, output_relative):
+                raise StorageError("output_conflict", f"目标文件已存在：{output_relative}")
+
             if source.kind == StorageKind.RCLONE:
                 input_path = cache_root / "input" / Path(relative)
-                await self.storage.download(source, relative, input_path, task_id=task_id)
-                await self._set_file_stage(item_id, FileStage.PROBING.value)
+                if not (
+                    input_path.is_file()
+                    and source_size is not None
+                    and input_path.stat().st_size == source_size
+                ):
+                    await self.storage.download(source, relative, input_path, task_id=task_id)
+                await self._set_file_stage(item_id, FileStage.PROBING.value, input_cache_path=str(input_path))
             else:
                 input_path = self.storage.local_path(source, relative if Path(source.path).is_dir() else "")
 
@@ -405,9 +446,6 @@ class Scheduler:
                     "transcode", task_id, process
                 ),
             )
-            output_relative = str(PurePosixPath(relative).with_suffix(f".{params.container}"))
-            if await self.storage.exists(destination, output_relative):
-                raise StorageError("output_conflict", f"目标文件已存在：{output_relative}")
 
             if destination.kind == StorageKind.LOCAL:
                 final_path = self.storage.local_path(destination, output_relative, allow_missing=True)
@@ -481,11 +519,11 @@ class Scheduler:
                 except asyncio.CancelledError:
                     raise
                 except (MediaError, OSError) as exc:
+                    self._safe_unlink(temp_path)
                     if self._task_stop_requested(task_id):
                         raise MediaError("task_stopped", "任务已停止") from exc
                     summary = self._summarize_transcode_error(exc)
                     failures.append(f"{registry.label(mode)}：{summary}")
-                    self._safe_unlink(temp_path)
                     next_mode = modes[index + 1] if index + 1 < len(modes) else None
                     if next_mode:
                         reason = {
@@ -531,6 +569,7 @@ class Scheduler:
                     if not item:
                         return
                     item.completed_artifact_path = str(temp_path)
+                    item.temp_output_path = None
                     item.artifact_size = artifact_size
                     item.transcode_completed_at = utcnow()
                     item.version += 1
@@ -743,6 +782,8 @@ class Scheduler:
                     raise MediaError("artifact_invalid", "待上传转码产物缺失或文件大小不匹配")
                 item.stage = FileStage.UPLOADING.value
                 item.version += 1
+                task.status = TaskStatus.RUNNING.value
+                task.started_at = task.started_at or utcnow()
                 task.current_upload_file_id = item.id
                 task.version += 1
                 session.commit()
@@ -750,7 +791,7 @@ class Scheduler:
                 input_cache = Path(item.input_cache_path) if item.input_cache_path else None
                 relative = item.final_output_path or item.relative_path
                 task_id = item.task_id
-                await self._publish_task_and_file(task, item)
+                await self._publish_task_and_file(session, task, item)
             final_ref = await self.storage.upload_artifact(
                 artifact,
                 destination,
@@ -801,7 +842,7 @@ class Scheduler:
                 task_id = task.id
                 session.commit()
                 await self.events.publish("companion.state", companion_dict(item), task_id=task_id, file_id=item.id, version=item.version)
-                await self.events.publish("task.state", task_dict(task), task_id=task_id, version=task.version)
+                await self.events.publish("task.state", task_with_activity(task, session), task_id=task_id, version=task.version)
             final = await self.storage.copy_companion(
                 source,
                 destination,
@@ -832,6 +873,11 @@ class Scheduler:
             if not item:
                 return
             stopped = item.task.stop_requested
+            if item.temp_output_path and (
+                item.temp_output_path != item.completed_artifact_path or not self._artifact_valid(item)
+            ):
+                self._safe_unlink(Path(item.temp_output_path))
+                item.temp_output_path = None
             item.stage = FileStage.INTERRUPTED.value if stopped else FileStage.FAILED.value
             item.last_error = str(exc)[-4000:]
             item.finished_at = utcnow()
@@ -860,11 +906,19 @@ class Scheduler:
             await self.events.log(item.task_id, "error", str(exc), item.id)
             await self._refresh_task(session, item.task)
 
-    async def _set_file_stage(self, item_id: str, stage: str) -> None:
+    async def _set_file_stage(
+        self,
+        item_id: str,
+        stage: str,
+        *,
+        input_cache_path: str | None = None,
+    ) -> None:
         with self.sessions() as session:
             item = session.get(TaskFile, item_id)
             if item:
                 item.stage = stage
+                if input_cache_path is not None:
+                    item.input_cache_path = input_cache_path
                 item.version += 1
                 session.commit()
                 await self._publish_file(item)
@@ -874,20 +928,45 @@ class Scheduler:
         update_task_summary(task)
         task.version += 1
         session.commit()
-        payload = task_dict(task)
+        payload = task_with_activity(task, session)
         await self.events.publish("task.metrics", payload, task_id=task.id, version=task.version)
         await self.events.publish("task.state", payload, task_id=task.id, version=task.version)
 
     async def _publish_file(self, item: TaskFile) -> None:
         await self.events.publish("file.state", file_dict(item, include_decision=True), task_id=item.task_id, file_id=item.id, version=item.version)
 
-    async def _publish_task_and_file(self, task: Task, item: TaskFile) -> None:
-        await self.events.publish("task.state", task_dict(task), task_id=task.id, version=task.version)
+    async def _publish_task_and_file(self, session: Session, task: Task, item: TaskFile) -> None:
+        await self.events.publish("task.state", task_with_activity(task, session), task_id=task.id, version=task.version)
         await self._publish_file(item)
+
+    @staticmethod
+    def _tasks_with_active_work(session: Session) -> list[Task]:
+        has_active_file = exists(
+            select(1).where(
+                TaskFile.task_id == Task.id,
+                TaskFile.stage.in_(ACTIVE_FILE_STAGES),
+            )
+        )
+        has_active_companion = exists(
+            select(1).where(
+                CompanionFile.task_id == Task.id,
+                CompanionFile.stage == CompanionStage.COPYING.value,
+            )
+        )
+        return list(
+            session.scalars(
+                select(Task).where(
+                    or_(
+                        Task.status == TaskStatus.RUNNING.value,
+                        (Task.status == TaskStatus.QUEUED.value) & (has_active_file | has_active_companion),
+                    )
+                )
+            ).all()
+        )
 
     async def _mark_active_interrupted(self, reason: str) -> None:
         with self.sessions() as session:
-            tasks = session.scalars(select(Task).where(Task.status == TaskStatus.RUNNING.value)).all()
+            tasks = self._tasks_with_active_work(session)
             for task in tasks:
                 task.status = TaskStatus.INTERRUPTED.value
                 task.interrupted_reason = reason
@@ -895,9 +974,20 @@ class Scheduler:
                 task.current_upload_file_id = None
                 task.version += 1
                 for item in task.files:
-                    if item.stage in {FileStage.DOWNLOADING.value, FileStage.PROBING.value, FileStage.TRANSCODING.value, FileStage.UPLOADING.value}:
+                    if item.stage in ACTIVE_FILE_STAGES:
+                        previous_stage = item.stage
                         item.stage = FileStage.INTERRUPTED.value
                         item.version += 1
+                        if (
+                            item.temp_output_path
+                            and previous_stage != FileStage.UPLOADING.value
+                            and (
+                                item.temp_output_path != item.completed_artifact_path
+                                or not self._artifact_valid(item)
+                            )
+                        ):
+                            self._safe_unlink(Path(item.temp_output_path))
+                            item.temp_output_path = None
                 for companion in task.companions:
                     if companion.stage == CompanionStage.COPYING.value:
                         companion.stage = CompanionStage.INTERRUPTED.value

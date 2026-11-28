@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from .models import CompanionFile, RuntimeCapability, Task, TaskFile
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from .models import CompanionFile, FileStage, RuntimeCapability, Task, TaskFile
 
 
 def iso(value: Any) -> str | None:
@@ -39,6 +42,47 @@ def task_dict(task: Task) -> dict[str, Any]:
         "finishedAt": iso(task.finished_at),
         "updatedAt": iso(task.updated_at),
     }
+
+
+def task_with_activity(task: Task, session: Session) -> dict[str, Any]:
+    value = task_dict(task)
+    transcode_file = (
+        session.get(TaskFile, task.current_transcode_file_id)
+        if task.current_transcode_file_id
+        else None
+    )
+    value["activeTranscodeFile"] = (
+        file_dict(transcode_file, include_decision=False) if transcode_file else None
+    )
+    upload_file = (
+        session.get(TaskFile, task.current_upload_file_id)
+        if task.current_upload_file_id
+        else None
+    )
+    upload_companion = (
+        session.get(CompanionFile, task.current_upload_file_id)
+        if task.current_upload_file_id and not upload_file
+        else None
+    )
+    value["activeUploadFile"] = (
+        file_dict(upload_file, include_decision=False)
+        if upload_file
+        else companion_dict(upload_companion)
+        if upload_companion
+        else None
+    )
+    value["uploadQueued"] = (
+        session.scalar(
+            select(func.count())
+            .select_from(TaskFile)
+            .where(
+                TaskFile.task_id == task.id,
+                TaskFile.stage == FileStage.UPLOAD_QUEUED.value,
+            )
+        )
+        or 0
+    )
+    return value
 
 
 def file_dict(item: TaskFile, *, include_decision: bool = True) -> dict[str, Any]:

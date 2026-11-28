@@ -62,6 +62,18 @@ def test_rotation_changes_display_dimensions() -> None:
     assert result["video"]["fps"] == pytest.approx(29.97, abs=0.01)
 
 
+def test_normalize_probe_falls_back_to_r_frame_rate_when_avg_frame_rate_is_zero() -> None:
+    raw = {
+        "streams": [{
+            "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080,
+            "avg_frame_rate": "0/0", "r_frame_rate": "24000/1001",
+        }],
+        "format": {"duration": "10.0"},
+    }
+    result = normalize_probe(raw)
+    assert result["video"]["fps"] == pytest.approx(23.976, abs=0.01)
+
+
 def test_sample_aspect_ratio_is_normalized_to_display_width() -> None:
     raw = {
         "streams": [{

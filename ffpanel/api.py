@@ -37,7 +37,7 @@ from .schemas import (
     TaskFilesResponse,
     TaskResponse,
 )
-from .serialize import companion_dict, file_dict, task_dict
+from .serialize import companion_dict, file_dict, task_with_activity
 from .storage import StorageError, StorageService, companion_selected
 from .task_state import update_task_summary
 
@@ -105,6 +105,8 @@ async def create_task(payload: CreateTaskRequest, request: Request, session: Ses
         await storage.validate_remote(payload.destination)
     if _locations_equal(payload.source, payload.destination, storage):
         raise HTTPException(status_code=409, detail={"code": "same_source_destination", "message": "输入和输出位置不能相同"})
+    if _destination_inside_source(payload.source, payload.destination, storage):
+        raise HTTPException(status_code=409, detail={"code": "overlapping_source_destination", "message": "输出位置不能位于输入目录内部"})
     record = request.app.state.scans.consume(payload.scan_token, payload.source, payload.companion_file_policy)
     videos = [entry for entry in record.entries if entry.category == "video"]
     companions = [entry for entry in record.entries if companion_selected(entry, payload.companion_file_policy)]
@@ -130,7 +132,7 @@ async def create_task(payload: CreateTaskRequest, request: Request, session: Ses
     session.add(task)
     session.commit()
     session.refresh(task)
-    result = task_dict(task)
+    result = task_with_activity(task, session)
     await request.app.state.events.publish("task.state", result, task_id=task.id, version=task.version)
     return result
 
@@ -144,7 +146,7 @@ async def snapshot(request: Request, session: Session = Depends(get_db)) -> dict
         else_=3,
     )
     tasks = session.scalars(select(Task).order_by(order, Task.created_at.desc())).all()
-    values = [_task_with_activity(task, session) for task in tasks]
+    values = [task_with_activity(task, session) for task in tasks]
     total_source = session.scalar(select(func.sum(TaskFile.source_size)).where(TaskFile.stage == FileStage.COMPLETED.value)) or 0
     total_output = session.scalar(select(func.sum(TaskFile.artifact_size)).where(TaskFile.stage == FileStage.COMPLETED.value)) or 0
     return {
@@ -162,7 +164,7 @@ async def snapshot(request: Request, session: Session = Depends(get_db)) -> dict
 
 @router.get("/tasks/{task_id}", response_model=TaskResponse)
 async def task_detail(task_id: str, session: Session = Depends(get_db)) -> dict[str, Any]:
-    return _task_with_activity(get_task_or_404(session, task_id), session)
+    return task_with_activity(get_task_or_404(session, task_id), session)
 
 
 @router.get("/tasks/{task_id}/files", response_model=TaskFilesResponse)
@@ -208,7 +210,7 @@ async def stop_task(task_id: str, request: Request, session: Session = Depends(g
     get_task_or_404(session, task_id)
     await request.app.state.scheduler.stop_task(task_id)
     with request.app.state.sessions() as fresh:
-        return task_dict(get_task_or_404(fresh, task_id))
+        return task_with_activity(get_task_or_404(fresh, task_id), fresh)
 
 
 @router.post("/tasks/{task_id}/retry", response_model=TaskResponse)
@@ -248,6 +250,9 @@ async def retry_task(task_id: str, request: Request, session: Session = Depends(
                 item.stage = FileStage.COMPLETED.value
                 item.finished_at = utcnow()
                 item.last_error = None
+                if item.input_cache_path:
+                    _safe_unlink(Path(item.input_cache_path))
+                    item.input_cache_path = None
                 item.version += 1
                 continue
             if final_stat:
@@ -267,17 +272,36 @@ async def retry_task(task_id: str, request: Request, session: Session = Depends(
                     final_path = request.app.state.storage.local_path(destination, item.final_output_path, allow_missing=True)
                     request.app.state.storage.commit_local(Path(item.completed_artifact_path), final_path)
                     item.completed_artifact_path = str(final_path)
+                    item.temp_output_path = None
+                    if item.input_cache_path:
+                        _safe_unlink(Path(item.input_cache_path))
+                        item.input_cache_path = None
                     item.stage = FileStage.COMPLETED.value
                     item.finished_at = utcnow()
         else:
             if item.temp_output_path:
                 _safe_unlink(Path(item.temp_output_path))
+            if item.completed_artifact_path:
+                final_local = (
+                    request.app.state.storage.local_path(destination, item.final_output_path, allow_missing=True)
+                    if destination.kind == StorageKind.LOCAL and item.final_output_path
+                    else None
+                )
+                artifact_path = Path(item.completed_artifact_path)
+                if final_local is None or artifact_path != final_local:
+                    _safe_unlink(artifact_path)
             item.stage = FileStage.PENDING.value
+            item.temp_output_path = None
+            item.completed_artifact_path = None
+            item.artifact_size = None
+            item.transcode_completed_at = None
             item.source_params_json = None
             item.effective_params_json = None
             item.decision_log_json = None
+            item.ffmpeg_argv_json = None
             item.progress_json = None
             item.ffmpeg_output = None
+            item.last_exit_code = None
         item.attempt += 1
         item.last_error = None
         if item.stage != FileStage.COMPLETED.value:
@@ -292,21 +316,32 @@ async def retry_task(task_id: str, request: Request, session: Session = Depends(
             companion.version += 1
     update_task_summary(task, pending_status=TaskStatus.QUEUED)
     session.commit()
-    result = task_dict(task)
+    result = task_with_activity(task, session)
     await request.app.state.events.publish("task.state", result, task_id=task.id, version=task.version)
     return result
 
 
 @router.delete("/tasks/{task_id}", status_code=204)
 async def delete_task(task_id: str, request: Request, session: Session = Depends(get_db)) -> Response:
-    task = get_task_or_404(session, task_id)
-    await request.app.state.scheduler.stop_task(task_id)
+    get_task_or_404(session, task_id)
+    await request.app.state.scheduler.stop_task(task_id, publish=False)
     await asyncio.sleep(0)
+    session.expire_all()
+    current = session.get(Task, task_id)
+    if not current:
+        return Response(status_code=204)
+    destination = StorageLocation.model_validate(current.destination_json)
+    temp_paths = _collect_uncommitted_temp_paths(current, destination, request.app.state.storage)
+    deleted_version = current.version + 1
     cache_root = request.app.state.settings.cache_dir / "tasks" / task_id
-    session.delete(task)
+    session.delete(current)
     session.commit()
+    for path in temp_paths:
+        _safe_unlink(path)
     if cache_root.is_dir():
         shutil.rmtree(cache_root, ignore_errors=True)
+    request.app.state.events.clear_logs(task_id)
+    await request.app.state.events.publish("task.deleted", {"id": task_id}, task_id=task_id, version=deleted_version)
     return Response(status_code=204)
 
 
@@ -332,17 +367,6 @@ async def events(request: Request) -> StreamingResponse:
     return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-def _task_with_activity(task: Task, session: Session) -> dict[str, Any]:
-    value = task_dict(task)
-    transcode_file = session.get(TaskFile, task.current_transcode_file_id) if task.current_transcode_file_id else None
-    value["activeTranscodeFile"] = file_dict(transcode_file, include_decision=False) if transcode_file else None
-    upload_file = session.get(TaskFile, task.current_upload_file_id) if task.current_upload_file_id else None
-    upload_companion = session.get(CompanionFile, task.current_upload_file_id) if task.current_upload_file_id and not upload_file else None
-    value["activeUploadFile"] = file_dict(upload_file, include_decision=False) if upload_file else companion_dict(upload_companion) if upload_companion else None
-    value["uploadQueued"] = session.scalar(select(func.count()).select_from(TaskFile).where(TaskFile.task_id == task.id, TaskFile.stage == FileStage.UPLOAD_QUEUED.value)) or 0
-    return value
-
-
 def _locations_equal(source: StorageLocation, destination: StorageLocation, storage: StorageService) -> bool:
     if source.kind != destination.kind:
         return False
@@ -354,11 +378,50 @@ def _locations_equal(source: StorageLocation, destination: StorageLocation, stor
     return bool(source.remote == destination.remote and source.path.strip("/") == destination.path.strip("/"))
 
 
+def _destination_inside_source(source: StorageLocation, destination: StorageLocation, storage: StorageService) -> bool:
+    if source.kind != destination.kind:
+        return False
+    if source.kind == StorageKind.LOCAL:
+        try:
+            src = storage.validate_local(source.path, allow_missing=True)
+            dst = storage.validate_local(destination.path, allow_missing=True)
+        except StorageError:
+            return False
+        return src.is_dir() and src in dst.parents
+    if source.remote != destination.remote:
+        return False
+    src_parts = [part for part in source.path.strip("/").split("/") if part]
+    dst_parts = [part for part in destination.path.strip("/").split("/") if part]
+    return len(dst_parts) > len(src_parts) and dst_parts[: len(src_parts)] == src_parts
+
+
 def _artifact_valid(item: TaskFile) -> bool:
     if not item.completed_artifact_path or item.artifact_size is None:
         return False
     path = Path(item.completed_artifact_path)
     return path.is_file() and path.stat().st_size == item.artifact_size
+
+
+def _collect_uncommitted_temp_paths(
+    task: Task,
+    destination: StorageLocation,
+    storage: StorageService,
+) -> list[Path]:
+    paths: list[Path] = []
+    for item in task.files:
+        if item.temp_output_path:
+            paths.append(Path(item.temp_output_path))
+        if item.completed_artifact_path and item.stage != FileStage.COMPLETED.value:
+            artifact = Path(item.completed_artifact_path)
+            final_local: Path | None = None
+            if destination.kind == StorageKind.LOCAL and item.final_output_path:
+                try:
+                    final_local = storage.local_path(destination, item.final_output_path, allow_missing=True)
+                except StorageError:
+                    final_local = None
+            if final_local is None or artifact != final_local:
+                paths.append(artifact)
+    return paths
 
 
 def _safe_unlink(path: Path) -> None:

@@ -60,6 +60,9 @@ class EventBus:
     def recent_logs(self, task_id: str) -> list[dict[str, Any]]:
         return list(self._logs[task_id])
 
+    def clear_logs(self, task_id: str) -> None:
+        self._logs.pop(task_id, None)
+
     @asynccontextmanager
     async def subscribe(self) -> AsyncIterator[asyncio.Queue[dict[str, Any]]]:
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
