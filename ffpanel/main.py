@@ -7,7 +7,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -30,6 +31,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        logging.getLogger("ffpanel").setLevel(getattr(logging, settings.log_level, logging.INFO))
         settings.ensure_directories()
         lock = ProcessLock(settings.config_dir / "ffpanel.lock")
         lock.acquire()
@@ -88,7 +90,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
-        return error_response(request, 422, "validation_error", "请求参数不合法", exc.errors())
+        errors = jsonable_encoder(exc.errors(), custom_encoder={Exception: str})
+        message = "请求参数不合法"
+        if isinstance(errors, list):
+            for item in errors:
+                if isinstance(item, dict) and item.get("type") == "value_error":
+                    raw_msg = str(item.get("msg") or "")
+                    cleaned = raw_msg.removeprefix("Value error, ").strip()
+                    if cleaned:
+                        message = cleaned
+                        break
+        return error_response(request, 422, "validation_error", message, errors)
 
     @app.exception_handler(SQLAlchemyError)
     async def database_error(request: Request, exc: SQLAlchemyError) -> JSONResponse:
@@ -97,10 +109,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     static_dir = Path(__file__).parent / "static"
     if static_dir.is_dir():
-        app.mount("/assets", StaticFiles(directory=static_dir / "assets"), name="assets")
+        assets_dir = static_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
 
         @app.get("/{full_path:path}", include_in_schema=False)
         async def spa(full_path: str) -> FileResponse:
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail={"code": "not_found", "message": "接口不存在"})
             candidate = (static_dir / full_path).resolve()
             if candidate.is_file() and static_dir.resolve() in candidate.parents:
                 return FileResponse(candidate)

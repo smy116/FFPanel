@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { AlertTriangle, ArrowLeft, ArrowRight, Check, Cpu, FolderOpen, Gauge, HardDrive, LoaderCircle, ScanSearch, Server, Settings2, Subtitles, Zap } from 'lucide-vue-next'
+import { AlertTriangle, ArrowLeft, ArrowRight, Check, ChevronDown, Cpu, FolderOpen, Gauge, HardDrive, LoaderCircle, ScanSearch, Server, Settings2, SlidersHorizontal, Subtitles, Zap } from 'lucide-vue-next'
 import { api } from '../api'
 import PathBrowserDialog from '../components/PathBrowserDialog.vue'
 import { useTasksStore } from '../stores/tasks'
-import type { CompanionFilePolicy, HardwareMode, ScanSummary, StorageLocation, TranscodeParams } from '../types'
+import type { CompanionFilePolicy, EncodingPreset, HardwareMode, ScanSummary, StorageLocation, TranscodeParams } from '../types'
 import { registerTaskTool } from '../webmcp'
 import { hardwareProfiles, recommendedMode, modeLabel as hardwareModeLabel, fallbackDescription as describeFallback } from '../hardware'
 import type { HardwareProfile } from '../types'
@@ -17,6 +17,8 @@ const error = ref('')
 const busy = ref(false)
 const scan = ref<ScanSummary | null>(null)
 const customBitrate = ref(false)
+const advancedOpen = ref(false)
+const customGop = ref(false)
 const browserOpen = ref(false)
 const browsing = ref<'source' | 'destination'>('source')
 const form = reactive({
@@ -27,12 +29,14 @@ const form = reactive({
     hardwareMode: 'cpu_cpu', autoFallback: true, videoCodec: 'hevc', container: 'mp4', height: 720,
     bitrateKbps: 2000, smartBitrateCap: true, frameRate: 'source', rateControl: 'vbr',
     audioStrategy: 'copy', subtitleStrategy: 'auto',
+    gopSize: null, preset: 'auto' as EncodingPreset, faststart: false, audioBitrateKbps: null, extraFfmpegArgs: null,
   } as TranscodeParams,
 })
 const steps = [
   ['路径与存储', '输入与输出位置'], ['编解码方案', '硬件与格式'],
   ['画质策略', '分辨率与码率'], ['确认并启动', '扫描与预检'],
 ]
+const presetLabels: Record<EncodingPreset, string> = { auto: '自动', fast: '速度优先', balanced: '均衡', quality: '画质优先' }
 const browserLocation = computed(() => form[browsing.value])
 const sourceLabel = computed(() => formatLocation(form.source))
 const destinationLabel = computed(() => formatLocation(form.destination))
@@ -43,6 +47,40 @@ const visibleProfiles = computed(() => profiles.value.filter(usable))
 const recommendation = computed(() => recommendedMode(profiles.value, form.params.videoCodec))
 const modeLabel = computed(() => hardwareModeLabel(form.params.hardwareMode, profiles.value))
 const fallbackDescription = computed(() => describeFallback(form.params.hardwareMode, profiles.value))
+const selectedProfile = computed(() => profiles.value.find((profile) => profile.id === form.params.hardwareMode))
+const presetSupported = computed(() => !selectedProfile.value || !['rockchip', 'vaapi'].includes(selectedProfile.value.backendId))
+const faststartApplicable = computed(() => form.params.container === 'mp4')
+const audioBitrateApplicable = computed(() => form.params.audioStrategy === 'aac')
+const audioBitrateModel = computed<string>({
+  get: () => (form.params.audioBitrateKbps == null ? '' : String(form.params.audioBitrateKbps)),
+  set: (value: string) => { form.params.audioBitrateKbps = value ? Number(value) : null },
+})
+const extraArgsModel = computed<string>({
+  get: () => form.params.extraFfmpegArgs ?? '',
+  set: (value: string) => { form.params.extraFfmpegArgs = value.length ? value : null },
+})
+const advancedSummary = computed(() => {
+  const items: string[] = []
+  if (form.params.gopSize != null) items.push(`GOP ${form.params.gopSize} 帧`)
+  if (form.params.preset && form.params.preset !== 'auto') items.push(`预设：${presetLabels[form.params.preset]}`)
+  if (faststartApplicable.value && form.params.faststart) items.push('MP4 faststart')
+  if (audioBitrateApplicable.value && form.params.audioBitrateKbps != null) items.push(`AAC ${form.params.audioBitrateKbps} kbps`)
+  if (form.params.extraFfmpegArgs?.trim()) items.push(`额外参数：${form.params.extraFfmpegArgs.trim()}`)
+  return items
+})
+const advancedCount = computed(() => advancedSummary.value.length)
+function selectGop(value: number | null) { customGop.value = false; form.params.gopSize = value }
+function enableCustomGop() { customGop.value = true; if (form.params.gopSize == null) form.params.gopSize = 120 }
+function hasUnclosedQuotes(raw: string): boolean {
+  let quote: '"' | "'" | null = null
+  for (let index = 0; index < raw.length; index += 1) {
+    const char = raw[index]
+    if (char === '\\' && quote !== "'" && index + 1 < raw.length) { index += 1; continue }
+    if (quote) { if (char === quote) quote = null }
+    else if (char === '"' || char === "'") quote = char
+  }
+  return quote !== null
+}
 function usable(profile: HardwareProfile) { return profile.available && profile.codecs.includes(form.params.videoCodec) }
 const selectedAvailable = computed(() => profiles.value.some((profile) => profile.id === form.params.hardwareMode && usable(profile)))
 const hardwareWarning = computed(() => {
@@ -71,15 +109,24 @@ function setKind(target: 'source' | 'destination', kind: 'local' | 'rclone') {
 }
 function openBrowser(target: 'source' | 'destination') { browsing.value = target; browserOpen.value = true }
 function formatLocation(location: StorageLocation) { return location.kind === 'local' ? location.path : `${location.remote || '未选择'}:${location.path}` }
+function locationKey(location: StorageLocation) {
+  const normalized = location.path.replace(/\\/g, '/').replace(/\/+$/, '')
+  return location.kind === 'local' ? (normalized || '/') : `${location.remote || ''}:${normalized.replace(/^\/+/, '')}`
+}
 function validate(current = step.value): boolean {
   error.value = ''
   if (current === 1) {
-    if (!form.source.path || !form.destination.path) error.value = '请填写输入和输出路径。'
+    if ((form.source.kind === 'local' && !form.source.path.trim()) || (form.destination.kind === 'local' && !form.destination.path.trim())) error.value = '请填写输入和输出路径。'
     else if ((form.source.kind === 'rclone' && !form.source.remote) || (form.destination.kind === 'rclone' && !form.destination.remote)) error.value = '远程存储必须选择 Remote。'
-    else if (sourceLabel.value === destinationLabel.value) error.value = '输入和输出位置不能相同。'
+    else if (form.source.kind === form.destination.kind && locationKey(form.source) === locationKey(form.destination)) error.value = '输入和输出位置不能相同。'
   }
   if (current === 2 && !selectedAvailable.value) error.value = `当前没有可用于 ${form.params.videoCodec.toUpperCase()} 的编解码方案，请检查 FFmpeg 与硬件能力。`
-  if (current === 3 && (form.params.bitrateKbps < 100 || form.params.bitrateKbps > 100000)) error.value = '目标码率必须在 100–100000 kbps 之间。'
+  if (current === 3) {
+    if (!Number.isInteger(form.params.bitrateKbps) || form.params.bitrateKbps < 100 || form.params.bitrateKbps > 100000) error.value = '目标码率必须是 100–100000 kbps 之间的整数。'
+    else if ((customGop.value || form.params.gopSize != null) && (!Number.isInteger(form.params.gopSize) || (form.params.gopSize as number) < 1 || (form.params.gopSize as number) > 3600)) error.value = 'GOP 关键帧间隔必须是 1–3600 之间的整数。'
+    else if (form.params.extraFfmpegArgs && form.params.extraFfmpegArgs.length > 1000) error.value = '自定义额外 FFmpeg 参数长度不能超过 1000 个字符。'
+    else if (form.params.extraFfmpegArgs && hasUnclosedQuotes(form.params.extraFfmpegArgs)) error.value = '自定义额外 FFmpeg 参数存在未闭合的引号，请检查。'
+  }
   return !error.value
 }
 function next() { if (validate()) step.value = Math.min(4, step.value + 1) }
@@ -92,13 +139,21 @@ async function runScan() {
   finally { busy.value = false }
 }
 async function createTask() {
-  if (!validate(2)) return
+  if (!validate(1) || !validate(2) || !validate(3)) return
   if (!scan.value) { error.value = '请先完成扫描。'; return }
   busy.value = true; error.value = ''
   try {
+    const params: TranscodeParams = {
+      ...form.params,
+      gopSize: form.params.gopSize ?? null,
+      preset: form.params.preset || 'auto',
+      faststart: faststartApplicable.value ? Boolean(form.params.faststart) : false,
+      audioBitrateKbps: audioBitrateApplicable.value ? (form.params.audioBitrateKbps ?? null) : null,
+      extraFfmpegArgs: form.params.extraFfmpegArgs?.trim() || null,
+    }
     const task = await api.createTask({
       name: form.name || undefined, source: form.source, destination: form.destination,
-      scanToken: scan.value.scanToken, companionFilePolicy: form.companionFilePolicy, params: form.params,
+      scanToken: scan.value.scanToken, companionFilePolicy: form.companionFilePolicy, params,
     })
     store.replaceTask(task)
     await router.push('/tasks')
@@ -172,12 +227,74 @@ function formatBytes(value: number) {
           <label class="switch-card"><input v-model="form.params.smartBitrateCap" type="checkbox" /><span class="switch-ui"></span><span><b>Smart Bitrate Cap</b><small>源码率较低时自动采用源码率</small></span></label>
         </div>
         <div class="advanced-grid"><label>帧率策略<select v-model="form.params.frameRate" class="select-input"><option value="source">保持源帧率</option><option v-for="fps in ['24','25','30','50','60']" :key="fps" :value="fps">{{ fps }} FPS</option></select></label><label>码率控制模式<select v-model="form.params.rateControl" class="select-input"><option value="vbr">VBR · 可变码率</option><option value="cbr">CBR · 恒定码率</option></select></label><label>音频策略<select v-model="form.params.audioStrategy" class="select-input"><option value="copy">复制音轨</option><option value="aac">转为 AAC</option><option value="drop">丢弃音频</option></select></label><label>字幕策略<select v-model="form.params.subtitleStrategy" class="select-input"><option value="auto">自动兼容</option><option value="copy">直接复制</option><option value="drop">丢弃字幕</option></select></label></div>
+
+        <div class="advanced-panel" :class="{ open: advancedOpen }">
+          <button type="button" class="advanced-toggle" :aria-expanded="advancedOpen" @click="advancedOpen = !advancedOpen">
+            <span class="advanced-toggle-title">
+              <SlidersHorizontal :size="17" />
+              <span><b>高级 FFmpeg 参数</b><small>GOP 关键帧间隔、编码预设、MP4 快速起播、AAC 码率与自定义额外参数</small></span>
+            </span>
+            <span class="advanced-toggle-meta">
+              <span v-if="advancedCount" class="advanced-badge">已配置 {{ advancedCount }} 项</span>
+              <ChevronDown :size="18" class="advanced-chevron" :class="{ rotated: advancedOpen }" />
+            </span>
+          </button>
+          <div v-show="advancedOpen" class="advanced-body">
+            <div>
+              <label class="field-label">GOP 关键帧间隔（帧数）</label>
+              <div class="pill-group">
+                <button type="button" :class="{ selected: !customGop && form.params.gopSize == null }" @click="selectGop(null)">自动<em>默认</em></button>
+                <button v-for="gop in [30, 60, 120, 250]" :key="gop" type="button" :class="{ selected: !customGop && form.params.gopSize === gop }" @click="selectGop(gop)">{{ gop }} 帧</button>
+                <button type="button" :class="{ selected: customGop }" @click="enableCustomGop">自定义 GOP</button>
+              </div>
+              <input v-if="customGop" v-model.number="form.params.gopSize" type="number" min="1" max="3600" class="number-input gop-input" placeholder="1–3600 帧" aria-label="自定义 GOP 帧数" />
+              <p class="field-hint">对应 FFmpeg <code>-g</code> 参数；数值越小拖动定位越快，压缩率略降。</p>
+            </div>
+
+            <div class="advanced-options-grid">
+              <label>
+                编码预设（Preset）
+                <select v-model="form.params.preset" class="select-input">
+                  <option value="auto">自动（编码器默认）</option>
+                  <option value="fast">速度优先（veryfast / p2）</option>
+                  <option value="balanced">均衡（medium / p4）</option>
+                  <option value="quality">画质优先（slow / p6）</option>
+                </select>
+                <small v-if="!presetSupported" class="field-hint">当前硬件方案不支持通用预设，将自动忽略；退回 CPU 时仍会生效。</small>
+              </label>
+
+              <label>
+                AAC 音频码率
+                <select v-model="audioBitrateModel" class="select-input" :disabled="!audioBitrateApplicable">
+                  <option value="">自动（FFmpeg 默认）</option>
+                  <option v-for="kbps in [96, 128, 192, 256, 320]" :key="kbps" :value="String(kbps)">{{ kbps }} kbps</option>
+                </select>
+                <small v-if="!audioBitrateApplicable" class="field-hint">仅音频策略选择「转为 AAC」时生效。</small>
+              </label>
+
+              <label class="switch-card compact-switch" :class="{ disabled: !faststartApplicable }">
+                <input v-model="form.params.faststart" type="checkbox" :disabled="!faststartApplicable" />
+                <span class="switch-ui"></span>
+                <span>
+                  <b>MP4 快速起播（faststart）</b>
+                  <small>{{ faststartApplicable ? '写入 -movflags +faststart，优化网页/远程秒播' : '仅 MP4 封装生效，MKV 将自动忽略' }}</small>
+                </span>
+              </label>
+            </div>
+
+            <div class="extra-args-block">
+              <label class="field-label" for="extra-ffmpeg-args">自定义额外 FFmpeg 参数（输出端）</label>
+              <input id="extra-ffmpeg-args" v-model="extraArgsModel" type="text" class="text-input mono-input" placeholder="例如：-bf 2 -profile:v high -x265-params aq-mode=3" />
+              <p class="field-hint">插入在 <code>-i</code> 之后、输出路径之前；自动退回时会原样保留。禁止覆盖系统关键参数（如 <code>-i</code> / <code>-f</code> / <code>-y</code> / <code>-progress</code> / <code>-map</code> / <code>-vf</code> / <code>-c:v</code>）或已配置的结构化参数。</p>
+            </div>
+          </div>
+        </div>
       </template>
 
       <template v-else>
         <div class="section-title"><div class="icon-tile"><ScanSearch :size="20" /></div><div><h2>预检确认与启动</h2><p>这里展示用户目标；单文件实际参数会在 ffprobe 后确定。</p></div></div>
         <label class="field-label">任务名称（可选）</label><input v-model="form.name" class="text-input" placeholder="不填写时使用输入目录名称" />
-        <div class="summary-grid"><div><small>输入位置</small><b>{{ sourceLabel }}</b></div><div><small>输出位置</small><b>{{ destinationLabel }}</b></div><div><small>伴随文件</small><b>{{ policyLabel }}</b></div><div><small>编解码模式</small><b>{{ modeLabel }}</b></div><div><small>自动退回</small><b>{{ form.params.autoFallback ? '开启 · 按档位逐级尝试' : '关闭 · 仅使用指定模式' }}</b></div><div><small>目标格式</small><b>{{ form.params.videoCodec.toUpperCase() }} · {{ form.params.container.toUpperCase() }}</b></div><div><small>画质上限</small><b>{{ form.params.height === -1 ? '原始高度' : `${form.params.height}p` }} · {{ form.params.bitrateKbps }} kbps</b></div></div>
+        <div class="summary-grid"><div><small>输入位置</small><b>{{ sourceLabel }}</b></div><div><small>输出位置</small><b>{{ destinationLabel }}</b></div><div><small>伴随文件</small><b>{{ policyLabel }}</b></div><div><small>编解码模式</small><b>{{ modeLabel }}</b></div><div><small>自动退回</small><b>{{ form.params.autoFallback ? '开启 · 按档位逐级尝试' : '关闭 · 仅使用指定模式' }}</b></div><div><small>目标格式</small><b>{{ form.params.videoCodec.toUpperCase() }} · {{ form.params.container.toUpperCase() }}</b></div><div><small>画质上限</small><b>{{ form.params.height === -1 ? '原始高度' : `${form.params.height}p` }} · {{ form.params.bitrateKbps }} kbps</b></div><div v-if="advancedSummary.length" class="summary-wide"><small>高级 FFmpeg 参数</small><b :title="advancedSummary.join(' · ')">{{ advancedSummary.join(' · ') }}</b></div></div>
         <div class="scan-panel">
           <button class="secondary-button scan-button" :disabled="busy" @click="runScan"><LoaderCircle v-if="busy" class="spin" :size="17" /><ScanSearch v-else :size="17" />{{ busy ? '正在扫描…' : '扫描并统计' }}</button>
           <div v-if="scan" class="scan-results"><div><strong>{{ scan.videoCount }}</strong><span>视频文件</span></div><div><strong>{{ scan.subtitleCount }}</strong><span>字幕文件</span></div><div><strong>{{ scan.otherCount }}</strong><span>其他文件</span></div><div><strong>{{ scan.companionCount }}</strong><span>将复制</span></div><div><strong>{{ formatBytes(scan.totalBytes) }}</strong><span>扫描体积</span></div></div>

@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings
+from .ffmpeg_args import parse_extra_ffmpeg_args
 from .hardware import registry
+from .hardware.common import resolve_backend_preset
 from .hardware.compat import (
     CapabilitySnapshot,
     legacy_snapshot,
@@ -114,7 +116,7 @@ def normalize_probe(raw: dict[str, Any], size_bytes: int | None = None) -> dict[
             "displayWidth": display_width,
             "displayHeight": display_height,
             "bitrateKbps": round(video_bitrate / 1000) if video_bitrate else None,
-            "fps": _parse_rate(video.get("avg_frame_rate") or video.get("r_frame_rate")),
+            "fps": _parse_rate(video.get("avg_frame_rate")) or _parse_rate(video.get("r_frame_rate")),
             "pixelFormat": video.get("pix_fmt"),
             "rotation": rotation,
             "sampleAspectRatio": video.get("sample_aspect_ratio") or "1:1",
@@ -166,6 +168,25 @@ def decide_parameters(
 
     profile = registry.profiles[requested.hardware_mode]
     backend = registry.backend_for(profile.id)
+    effective_preset = resolve_backend_preset(backend.id, requested.preset)
+    if requested.preset != "auto" and effective_preset is None:
+        reasons.append(
+            _reason(
+                "preset",
+                "preset_unsupported_by_backend",
+                f"{profile.label}不支持通用编码预设，已忽略",
+            )
+        )
+    try:
+        extra_args = parse_extra_ffmpeg_args(
+            requested.extra_ffmpeg_args,
+            gop_size=requested.gop_size,
+            preset=requested.preset,
+            faststart=requested.faststart,
+            audio_bitrate_kbps=requested.audio_bitrate_kbps,
+        )
+    except ValueError as exc:
+        raise MediaError("invalid_extra_ffmpeg_args", str(exc)) from exc
     request = VideoRequest(
         source_codec=str(video.get("codec")), video_codec=requested.video_codec,
         pixel_format=str(video.get("pixelFormat") or "yuv420p"),
@@ -174,6 +195,8 @@ def decide_parameters(
             rotation=rotation, normalize_sar=not math.isclose(sar, 1.0),
             bitrate_kbps=bitrate, frame_rate=requested.frame_rate,
             rate_control=requested.rate_control,
+            gop_size=requested.gop_size,
+            preset=effective_preset,
         ),
     )
     plan = backend.plan_video(request, profile, capabilities.for_backend(backend.id))
@@ -196,7 +219,24 @@ def decide_parameters(
         else:
             raise MediaError("container_subtitle_incompatible", "MP4 无法安全转换当前图形字幕")
 
-    effective = {
+    effective_faststart = requested.faststart and requested.container == "mp4"
+    if requested.faststart and requested.container != "mp4":
+        reasons.append(
+            _reason("faststart", "faststart_mp4_only", "MP4 快速起播仅适用于 MP4 封装，MKV 已忽略")
+        )
+    effective_audio_bitrate = (
+        requested.audio_bitrate_kbps if requested.audio_strategy == "aac" else None
+    )
+    if requested.audio_bitrate_kbps is not None and requested.audio_strategy != "aac":
+        reasons.append(
+            _reason(
+                "audioBitrateKbps",
+                "audio_bitrate_aac_only",
+                "音频码率仅在转为 AAC 时生效，当前音频策略已忽略",
+            )
+        )
+
+    effective: dict[str, Any] = {
         "hardwareMode": requested.hardware_mode,
         "videoCodec": requested.video_codec,
         "encoder": plan.encoder,
@@ -214,6 +254,16 @@ def decide_parameters(
         "audioCodec": {"copy": "copy", "aac": "aac", "drop": None}[requested.audio_strategy],
         "subtitleCodec": subtitle_codec,
     }
+    if requested.gop_size is not None:
+        effective["gopSize"] = requested.gop_size
+    if requested.preset != "auto":
+        effective["preset"] = effective_preset
+    if requested.faststart:
+        effective["faststart"] = effective_faststart
+    if requested.audio_bitrate_kbps is not None:
+        effective["audioBitrateKbps"] = effective_audio_bitrate
+    if extra_args:
+        effective["extraFfmpegArgs"] = list(extra_args)
     if plan.device is not None:
         effective.update(hardwareDevice=plan.device, pixelFormat=plan.pixel_format)
         if profile.backend_id == "qsv" and requested.rate_control == "vbr":
@@ -235,7 +285,14 @@ def build_ffmpeg_argv(
     argv += ["-i", str(input_path), "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?"]
     argv.extend(video_args.after_input)
     argv += ["-c:a", effective["audioCodec"]] if effective.get("audioCodec") else ["-an"]
+    if effective.get("audioCodec") == "aac" and effective.get("audioBitrateKbps"):
+        argv += ["-b:a", f"{effective['audioBitrateKbps']}k"]
     argv += ["-c:s", effective["subtitleCodec"]] if effective.get("subtitleCodec") else ["-sn"]
+    if effective.get("faststart") and effective["container"] == "mp4":
+        argv += ["-movflags", "+faststart"]
+    extra_args = effective.get("extraFfmpegArgs")
+    if extra_args:
+        argv.extend(extra_args)
     argv += ["-f", "matroska" if effective["container"] == "mkv" else "mp4", "-y", str(output_path)]
     return argv
 

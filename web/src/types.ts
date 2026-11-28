@@ -16,6 +16,8 @@ export interface HardwareProfile {
 }
 export type StorageKind = 'local' | 'rclone'
 
+export type EncodingPreset = 'auto' | 'fast' | 'balanced' | 'quality'
+
 export interface StorageLocation { kind: StorageKind; path: string; remote?: string | null }
 export interface TranscodeParams {
   hardwareMode: HardwareMode
@@ -29,6 +31,11 @@ export interface TranscodeParams {
   rateControl: 'vbr' | 'cbr'
   audioStrategy: 'copy' | 'aac' | 'drop'
   subtitleStrategy: 'auto' | 'copy' | 'drop'
+  gopSize?: number | null
+  preset?: EncodingPreset
+  faststart?: boolean
+  audioBitrateKbps?: number | null
+  extraFfmpegArgs?: string | null
 }
 
 export interface ParameterReason { field: string; code: string; message: string }

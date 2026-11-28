@@ -168,6 +168,8 @@ def restore_video_plan(effective: dict[str, Any], registry: HardwareRegistry) ->
             bitrate_kbps=effective["bitrateKbps"],
             frame_rate=effective["frameRate"],
             rate_control=effective["rateControl"],
+            gop_size=effective.get("gopSize"),
+            preset=effective.get("preset"),
         ),
         scale_filter=effective.get("scaleFilter"),
         device=effective.get("hardwareDevice"),

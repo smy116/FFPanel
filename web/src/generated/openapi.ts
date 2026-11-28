@@ -739,6 +739,23 @@ export interface components {
              * @enum {string}
              */
             subtitleStrategy: "auto" | "copy" | "drop";
+            /** Gopsize */
+            gopSize?: number | null;
+            /**
+             * Preset
+             * @default auto
+             * @enum {string}
+             */
+            preset: "auto" | "fast" | "balanced" | "quality";
+            /**
+             * Faststart
+             * @default false
+             */
+            faststart: boolean;
+            /** Audiobitratekbps */
+            audioBitrateKbps?: number | null;
+            /** Extraffmpegargs */
+            extraFfmpegArgs?: string | null;
         };
         /** TranscodeProgress */
         TranscodeProgress: {

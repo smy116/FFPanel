@@ -1,4 +1,4 @@
-from .common import bitrate_args, frame_rate_args, software_filter
+from .common import bitrate_args, frame_rate_args, gop_args, software_filter
 from .types import (
     BackendCapabilities,
     FFmpegInventory,
@@ -86,6 +86,11 @@ class RockchipBackend:
         }.get(request.source_codec, request.source_codec)
         hardware_decode = profile.decode_mode == "hardware"
         needs_rga = hardware_decode and settings.transform_required
+        if hardware_decode and settings.rotation not in {0, 90, 180, 270}:
+            raise MediaError(
+                "hardware_transform_unavailable",
+                f"RGA 硬件旋转不支持 {settings.rotation}°",
+            )
         if hardware_decode and (
             not capabilities.features.get("mpp", False)
             or f"{codec}_rkmpp" not in capabilities.decoders
@@ -118,7 +123,12 @@ class RockchipBackend:
             if plan.scale_filter in {"scale_rkrga", "vpp_rkrga"}:
                 size = f"w={settings.width}:h={settings.height}:format=nv12"
                 if settings.rotation:
-                    transpose = {90: "cclock", 180: "reversal", 270: "clock"}[settings.rotation]
+                    transpose = {90: "cclock", 180: "reversal", 270: "clock"}.get(settings.rotation)
+                    if not transpose:
+                        raise MediaError(
+                            "hardware_transform_unavailable",
+                            f"RGA 硬件旋转不支持 {settings.rotation}°",
+                        )
                     vf = f"vpp_rkrga={size}:transpose={transpose}"
                 else:
                     vf = f"scale_rkrga={size}"
@@ -129,5 +139,6 @@ class RockchipBackend:
             after += ["-vf", vf]
         after += bitrate_args(plan)
         after += ["-rc_mode", settings.rate_control.upper()]
+        after += gop_args(settings)
         after += frame_rate_args(settings)
         return VideoArguments(tuple(before), tuple(after))

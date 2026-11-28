@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_camel
 
+from .ffmpeg_args import parse_extra_ffmpeg_args
 from .models import CompanionStage, FileStage, TaskStatus
 
 
@@ -49,6 +50,7 @@ FrameRate = Literal["source", "24", "25", "30", "50", "60"]
 RateControl = Literal["vbr", "cbr"]
 AudioStrategy = Literal["copy", "aac", "drop"]
 SubtitleStrategy = Literal["auto", "copy", "drop"]
+EncodingPreset = Literal["auto", "fast", "balanced", "quality"]
 
 
 class TranscodeParams(APIModel):
@@ -63,6 +65,26 @@ class TranscodeParams(APIModel):
     rate_control: RateControl = "vbr"
     audio_strategy: AudioStrategy = "copy"
     subtitle_strategy: SubtitleStrategy = "auto"
+    gop_size: int | None = Field(default=None, ge=1, le=3600)
+    preset: EncodingPreset = "auto"
+    faststart: bool = False
+    audio_bitrate_kbps: int | None = Field(default=None, ge=32, le=1024)
+    extra_ffmpeg_args: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def validate_advanced_params(self) -> TranscodeParams:
+        if self.extra_ffmpeg_args is not None:
+            normalized = self.extra_ffmpeg_args.strip()
+            self.extra_ffmpeg_args = normalized or None
+        if self.extra_ffmpeg_args:
+            parse_extra_ffmpeg_args(
+                self.extra_ffmpeg_args,
+                gop_size=self.gop_size,
+                preset=self.preset,
+                faststart=self.faststart,
+                audio_bitrate_kbps=self.audio_bitrate_kbps,
+            )
+        return self
 
 
 class BrowseRequest(APIModel):

@@ -55,6 +55,8 @@ class VideoSettings:
     bitrate_kbps: int
     frame_rate: FrameRate
     rate_control: RateControl
+    gop_size: int | None = None
+    preset: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

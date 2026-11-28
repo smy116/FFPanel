@@ -1,6 +1,6 @@
 """GPU video planners. Device discovery and subprocesses live in detection.py."""
 
-from .common import bitrate_args, frame_rate_args, software_filter
+from .common import bitrate_args, frame_rate_args, gop_args, preset_args, software_filter
 from .types import (
     BackendCapabilities,
     FFmpegInventory,
@@ -117,6 +117,8 @@ class GpuBackend:
         elif settings.rate_control == "vbr":
             # QSV selects CBR when average == maximum; keep maximum at the user's ceiling.
             after[after.index("-b:v") + 1] = f"{max(1, settings.bitrate_kbps * 9 // 10)}k"
+        after += preset_args(settings)
+        after += gop_args(settings)
         after += frame_rate_args(settings)
         return VideoArguments(tuple(before), tuple(after))
 

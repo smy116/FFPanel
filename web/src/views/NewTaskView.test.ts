@@ -141,5 +141,86 @@ describe('new task wizard', () => {
     await flushPromises()
     expect(api.createTask).toHaveBeenCalledWith(expect.objectContaining({ params: expect.objectContaining({ autoFallback: true }) }))
   })
+
+  it('allows empty rclone root path and rejects non-integer custom bitrate', async () => {
+    vi.mocked(api.remotes).mockResolvedValueOnce({ items: ['nas'], available: true })
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/new', component: NewTaskView }] })
+    await router.push('/new'); await router.isReady()
+    const wrapper = mount(NewTaskView, { global: { plugins: [router] } })
+    await flushPromises()
+    const rcloneButtons = wrapper.findAll('button').filter((button) => button.text().includes('Rclone'))
+    await rcloneButtons[0]!.trigger('click')
+    await wrapper.findAll('button').find((button) => button.text().includes('下一步'))!.trigger('click')
+    expect(wrapper.text()).toContain('硬件加速与编解码方案')
+    await wrapper.findAll('button').find((button) => button.text().includes('下一步'))!.trigger('click')
+    await wrapper.findAll('button').find((button) => button.text() === '自定义')!.trigger('click')
+    await wrapper.find('input.number-input').setValue('')
+    await wrapper.findAll('button').find((button) => button.text().includes('下一步'))!.trigger('click')
+    expect(wrapper.text()).toContain('目标码率必须是 100–100000 kbps 之间的整数')
+  })
+
+  it('configures collapsible advanced FFmpeg parameters, validates inputs, and submits them', async () => {
+    vi.mocked(api.scan).mockResolvedValueOnce({ scanToken: 'scan-adv', videoCount: 1, subtitleCount: 0, otherCount: 0, companionCount: 0, totalBytes: 10, expiresAt: '' })
+    vi.mocked(api.createTask).mockRejectedValueOnce(new Error('captured'))
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/new', component: NewTaskView }, { path: '/tasks', component: { template: '<div />' } }] })
+    await router.push('/new'); await router.isReady()
+    const wrapper = mount(NewTaskView, { global: { plugins: [router] } })
+    await flushPromises()
+    const next = () => wrapper.findAll('button').find((button) => button.text().includes('下一步'))!
+    await next().trigger('click')
+    await next().trigger('click')
+
+    // Panel starts collapsed.
+    const toggle = wrapper.find('.advanced-toggle')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+
+    // AAC audio bitrate is disabled while audioStrategy is copy.
+    const aacSelect = wrapper.findAll('label').find((label) => label.text().includes('AAC 音频码率'))!.find('select')
+    expect((aacSelect.element as HTMLSelectElement).disabled).toBe(true)
+
+    // Switch audioStrategy to aac and set bitrate + GOP + preset + faststart + extra args.
+    const audioSelect = wrapper.findAll('label').find((label) => label.text().includes('音频策略'))!.find('select')
+    await audioSelect.setValue('aac')
+    expect((aacSelect.element as HTMLSelectElement).disabled).toBe(false)
+    await aacSelect.setValue('192')
+    await wrapper.findAll('button').find((button) => button.text() === '60 帧')!.trigger('click')
+    const presetSelect = wrapper.findAll('label').find((label) => label.text().includes('编码预设'))!.find('select')
+    await presetSelect.setValue('quality')
+    const faststartInput = wrapper.findAll('label').find((label) => label.text().includes('MP4 快速起播'))!.find('input')
+    await faststartInput.setValue(true)
+
+    // Unclosed quotes should fail Step 3 validation.
+    const extraInput = wrapper.find('#extra-ffmpeg-args')
+    await extraInput.setValue('-bf "2')
+    await next().trigger('click')
+    expect(wrapper.text()).toContain('未闭合的引号')
+
+    await extraInput.setValue('-bf 2 -profile:v high')
+    expect(wrapper.find('.advanced-badge').text()).toBe('已配置 5 项')
+    await next().trigger('click')
+
+    // Step 4 summary displays advanced parameters.
+    expect(wrapper.text()).toContain('高级 FFmpeg 参数')
+    expect(wrapper.text()).toContain('GOP 60 帧')
+    expect(wrapper.text()).toContain('预设：画质优先')
+    expect(wrapper.text()).toContain('MP4 faststart')
+    expect(wrapper.text()).toContain('AAC 192 kbps')
+
+    await wrapper.findAll('button').find((button) => button.text().includes('扫描并统计'))!.trigger('click')
+    await flushPromises()
+    await wrapper.findAll('button').find((button) => button.text().includes('立即加入转码队列'))!.trigger('click')
+    await flushPromises()
+    expect(api.createTask).toHaveBeenCalledWith(expect.objectContaining({
+      params: expect.objectContaining({
+        gopSize: 60,
+        preset: 'quality',
+        faststart: true,
+        audioBitrateKbps: 192,
+        extraFfmpegArgs: '-bf 2 -profile:v high',
+      }),
+    }))
+  })
 })
 

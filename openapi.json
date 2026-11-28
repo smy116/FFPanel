@@ -2557,6 +2557,60 @@
             ],
             "title": "Subtitlestrategy",
             "default": "auto"
+          },
+          "gopSize": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 3600.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gopsize"
+          },
+          "preset": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "fast",
+              "balanced",
+              "quality"
+            ],
+            "title": "Preset",
+            "default": "auto"
+          },
+          "faststart": {
+            "type": "boolean",
+            "title": "Faststart",
+            "default": false
+          },
+          "audioBitrateKbps": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 1024.0,
+                "minimum": 32.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audiobitratekbps"
+          },
+          "extraFfmpegArgs": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1000
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extraffmpegargs"
           }
         },
         "type": "object",

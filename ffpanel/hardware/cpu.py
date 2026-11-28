@@ -1,4 +1,4 @@
-from .common import bitrate_args, frame_rate_args, software_filter
+from .common import bitrate_args, frame_rate_args, gop_args, preset_args, software_filter
 from .types import (
     BackendCapabilities,
     FFmpegInventory,
@@ -53,5 +53,7 @@ class CpuBackend:
                 vf += ",setsar=1"
             after += ["-vf", vf]
         after += bitrate_args(plan)
+        after += preset_args(settings)
+        after += gop_args(settings)
         after += frame_rate_args(settings)
         return VideoArguments(before, tuple(after))
